@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io::{BufRead, Seek, SeekFrom, Write};
+use std::rc::Rc;
 
 use jpeg_encoder::{
     ChromaSubsamplingMethod, Encoder, EncodingError, ImageBuffer, JpegColorType, SamplingFactor,
@@ -13,7 +14,7 @@ use crate::baseline::{self, Header, Request};
 use crate::buffered;
 use crate::limits::Budget;
 use crate::orient::Orientation;
-use crate::resize::{Scaler, Window};
+use crate::resize::{Queue, Scaler, Window};
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Error, Result};
 
@@ -212,18 +213,27 @@ impl<T: ZByteReaderTrait> RowSource for JpegSource<T> {
     }
 }
 
-/// Resizes a JPEG straight from its colour planes.
+/// An image resized straight from the colour planes of a JPEG.
 ///
 /// Most photos store colour at half size. Resizing the planes as stored skips
 /// enlarging them first, and halves the samples to filter.
+///
+/// Several of them can share one decoder, see [`crate::split`].
 pub(crate) struct PlanarResize<T: ZByteReaderTrait> {
-    decoder: PlaneDecoder<T>,
+    planes: Rc<RefCell<Planes<T>>>,
+    index: usize,
     info: ImageInfo,
-    planes: Vec<Plane>,
     /// Colour is made at half size and each sample used for 2x2 pixels.
     half_chroma: bool,
     rows_written: usize,
+    /// The current row of each plane.
+    rows: Vec<Vec<u8>>,
     out: Vec<u8>,
+}
+
+struct Planes<T: ZByteReaderTrait> {
+    decoder: PlaneDecoder<T>,
+    planes: Vec<Plane>,
 }
 
 enum PlaneDecoder<T: ZByteReaderTrait> {
@@ -233,32 +243,40 @@ enum PlaneDecoder<T: ZByteReaderTrait> {
 }
 
 struct Plane {
-    scaler: Scaler,
     /// Samples per decoded row, including any padding.
     width: usize,
-    /// Rows per decoded strip.
-    strip_rows: usize,
-    /// Decoded rows. Planes can want slightly different parts of the image, so
-    /// rows left over from one strip are kept in front of the next.
-    rows: Vec<u8>,
-    next: usize,
-    end: usize,
-    out: Vec<u8>,
+    /// One strip of decoded rows.
+    strip: Vec<u8>,
+    /// One for each image.
+    outputs: Vec<(Scaler, Queue)>,
 }
 
-impl Plane {
-    /// Moves unused rows to the front and returns the space after them.
-    fn make_room(&mut self) -> &mut [u8] {
-        self.rows
-            .copy_within(self.next * self.width..self.end * self.width, 0);
-        self.end -= self.next;
-        self.next = 0;
-        let start = self.end * self.width;
-        let needed = start + self.strip_rows * self.width;
-        if self.rows.len() < needed {
-            self.rows.resize(needed, 0);
+/// An image for [`JpegSource::into_resized`] to make.
+pub(crate) struct Target {
+    /// The part to use, in pixels of the whole image.
+    pub windows: (Window, Window),
+    pub width: usize,
+    pub height: usize,
+    /// Compute colour at half size and repeat it. An encoder that halves it
+    /// anyway gets the same samples back, for a quarter of the work.
+    pub half_chroma: bool,
+}
+
+impl Target {
+    /// The window and size of one plane.
+    fn plane(&self, chroma: bool) -> ((Window, Window), usize, usize) {
+        if !(chroma && self.half_chroma) {
+            return (self.windows, self.width, self.height);
         }
-        &mut self.rows[start..needed]
+        // An odd side rounds up, so the last sample reaches past it.
+        let half = |n: usize, w: Window| {
+            let m = n.div_ceil(2);
+            let len = w.len * (2 * m) as f64 / n as f64;
+            (m, Window { len, ..w })
+        };
+        let (w, columns) = half(self.width, self.windows.0);
+        let (h, lines) = half(self.height, self.windows.1);
+        ((columns, lines), w, h)
     }
 }
 
@@ -272,24 +290,18 @@ impl<T: BufRead + Seek> JpegSource<T> {
         )
     }
 
-    /// Crops and resizes. `windows` are in pixels of the whole image. Colour
-    /// images come out as YCbCr.
-    ///
-    /// With `half_chroma`, colour is computed at half size and repeated. An
-    /// encoder that halves it anyway gets the same samples back, for a quarter
-    /// of the work.
+    /// Crops and resizes. Colour images come out as YCbCr. `first` is the target
+    /// that will be read first. The others are kept in memory.
     ///
     /// With `shrink`, blocks may be decoded at reduced size when the output is
     /// much smaller. See [`block_size`].
     pub(crate) fn into_resized(
         mut self,
-        windows: (Window, Window),
-        width: usize,
-        height: usize,
-        half_chroma: bool,
+        targets: &[Target],
+        first: usize,
         shrink: bool,
         budget: &mut Budget,
-    ) -> Result<PlanarResize<T>> {
+    ) -> Result<Vec<PlanarResize<T>>> {
         // Samples per MCU, or relative to the other planes.
         let factors: Vec<(usize, usize)> = match &self.header {
             Some(header) => header.components.iter().map(|c| (c.h, c.v)).collect(),
@@ -314,63 +326,57 @@ impl<T: BufRead + Seek> JpegSource<T> {
         let mut planes = Vec::with_capacity(factors.len());
         let mut requests = Vec::with_capacity(factors.len());
         for (i, &(h, v)) in factors.iter().enumerate() {
-            let halve = half_chroma && i > 0;
-            let (width, height, windows) = if halve {
-                // An odd side rounds up, so the last sample reaches past it.
-                let half = |n: usize, w: Window| {
-                    let m = n.div_ceil(2);
-                    let len = w.len * (2 * m) as f64 / n as f64;
-                    (m, Window { len, ..w })
-                };
-                let ((w, columns), (h, lines)) = (half(width, windows.0), half(height, windows.1));
-                (w, h, (columns, lines))
-            } else {
-                (width, height, windows)
-            };
-            let size = if shrink && self.header.is_some() {
+            let sizes: Vec<_> = targets.iter().map(|t| t.plane(i > 0)).collect();
+            // The largest that any of them wants.
+            let wanted = sizes.iter().map(|&(windows, width, height)| {
                 let ratio = |w: Window, factor: usize, max: usize, out: usize| {
                     w.len * factor as f64 / max as f64 / out as f64
                 };
                 block_size(
                     ratio(windows.0, h, h_max, width).min(ratio(windows.1, v, v_max, height)),
                 )
+            });
+            let size = if shrink && self.header.is_some() {
+                wanted.max().unwrap_or(8)
             } else {
                 8
             };
-            let columns = scale_window(windows.0, self.info.width, h * size, h_max * 8);
-            let lines = scale_window(windows.1, self.info.height, v * size, v_max * 8);
             let stride = match &self.header {
                 Some(_) => mcu_columns * h * size,
                 None => (self.info.width * h).div_ceil(h_max),
             };
-            let strip_rows = v * size;
-            // One strip and about as much again in rows left over.
-            budget.claim(&[stride, strip_rows, 2])?;
+            let strip_len = stride * v * size;
+            budget.claim(&[strip_len])?;
+            // Decode what any of them reads.
+            let (mut columns_read, mut lines_read) = (Vec::new(), Vec::new());
+            let mut outputs = Vec::with_capacity(targets.len());
+            for (j, (windows, width, height)) in sizes.into_iter().enumerate() {
+                let columns = scale_window(windows.0, self.info.width, h * size, h_max * 8);
+                let lines = scale_window(windows.1, self.info.height, v * size, v_max * 8);
+                columns_read.push(columns);
+                lines_read.push(lines);
+                let mut queue = Queue::new(width);
+                if j != first {
+                    queue.reserve(height, budget)?;
+                }
+                let scaler = Scaler::new(stride, 1, (columns, lines), width, height, budget)?;
+                outputs.push((scaler, queue));
+            }
+            let hull = |windows: &[Window]| {
+                let from = windows.iter().map(|w| w.from).min().unwrap_or(0);
+                from..windows.iter().map(|w| w.to).max().unwrap_or(0)
+            };
             requests.push(Request {
                 size,
-                columns: columns.from..columns.to,
-                rows: lines.from..lines.to,
+                columns: hull(&columns_read),
+                rows: hull(&lines_read),
             });
             planes.push(Plane {
-                scaler: Scaler::new(stride, 1, (columns, lines), width, height, budget)?,
                 width: stride,
-                strip_rows,
-                rows: Vec::new(),
-                next: 0,
-                end: 0,
-                out: vec![0; width],
+                strip: vec![0; strip_len],
+                outputs,
             });
         }
-        let format = match (planes.len(), half_chroma) {
-            (1, _) => PixelFormat::Luma,
-            (_, false) => PixelFormat::YCbCr,
-            (_, true) => PixelFormat::YCbCrRepeated,
-        };
-        let info = ImageInfo {
-            width,
-            height,
-            format,
-        };
         let decoder = match self.header {
             Some(header) if header.buffered => {
                 let input = self.decoder.into_inner();
@@ -383,14 +389,29 @@ impl<T: BufRead + Seek> JpegSource<T> {
             }
             None => PlaneDecoder::Zune(Box::new(self.decoder)),
         };
-        Ok(PlanarResize {
-            decoder,
-            info,
-            planes,
-            half_chroma,
-            rows_written: 0,
-            out: vec![0; info.row_len()],
-        })
+        let count = planes.len();
+        let planes = Rc::new(RefCell::new(Planes { decoder, planes }));
+        let outputs = targets.iter().enumerate().map(|(index, target)| {
+            let info = ImageInfo {
+                width: target.width,
+                height: target.height,
+                format: match (count, target.half_chroma) {
+                    (1, _) => PixelFormat::Luma,
+                    (_, false) => PixelFormat::YCbCr,
+                    (_, true) => PixelFormat::YCbCrRepeated,
+                },
+            };
+            PlanarResize {
+                planes: Rc::clone(&planes),
+                index,
+                info,
+                half_chroma: target.half_chroma,
+                rows_written: 0,
+                rows: vec![Vec::new(); count],
+                out: vec![0; info.row_len()],
+            }
+        });
+        Ok(outputs.collect())
     }
 }
 
@@ -431,36 +452,38 @@ fn scale_window(window: Window, full: usize, num: usize, den: usize) -> Window {
     }
 }
 
-impl<T: BufRead + Seek> PlanarResize<T> {
+impl<T: BufRead + Seek> Planes<T> {
+    /// Decodes some more and resizes it for every image.
     fn read_strip(&mut self) -> Result<()> {
         let strides: Vec<usize> = self.planes.iter().map(|p| p.width).collect();
-        let mut targets: Vec<&mut [u8]> = self.planes.iter_mut().map(Plane::make_room).collect();
+        let mut targets: Vec<&mut [u8]> =
+            self.planes.iter_mut().map(|p| &mut p.strip[..]).collect();
+        let mut rows = [usize::MAX; 4];
         match &mut self.decoder {
-            PlaneDecoder::Baseline(decoder) => {
-                decoder.next_row(&mut targets)?;
-                self.planes.iter_mut().for_each(|p| p.end += p.strip_rows);
-                Ok(())
-            }
-            PlaneDecoder::Buffered(decoder) => {
-                decoder.next_row(&mut targets)?;
-                self.planes.iter_mut().for_each(|p| p.end += p.strip_rows);
-                Ok(())
-            }
+            PlaneDecoder::Baseline(decoder) => decoder.next_row(&mut targets)?,
+            PlaneDecoder::Buffered(decoder) => decoder.next_row(&mut targets)?,
             PlaneDecoder::Zune(decoder) => {
                 let status = decoder
                     .raw_output()
                     .decode_next_imcu_row(&mut targets, &strides);
                 match status.map_err(decode_error)? {
                     RawImcuRowStatus::RowReady { rows_written } => {
-                        for (plane, rows) in self.planes.iter_mut().zip(rows_written) {
-                            plane.end += rows;
+                        for (rows, written) in rows.iter_mut().zip(rows_written) {
+                            *rows = written;
                         }
-                        Ok(())
                     }
-                    _ => Err(Error::Decode("unexpected end of image data".into())),
+                    _ => return Err(Error::Decode("unexpected end of image data".into())),
                 }
             }
         }
+        for (plane, rows) in self.planes.iter_mut().zip(rows) {
+            for (scaler, queue) in &mut plane.outputs {
+                for row in plane.strip.chunks_exact(plane.width).take(rows) {
+                    scaler.feed(row, queue);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -470,28 +493,21 @@ impl<T: BufRead + Seek> RowSource for PlanarResize<T> {
     }
 
     fn next_row(&mut self) -> Result<&[u8]> {
+        let planes = &mut *self.planes.borrow_mut();
         // Half-size colour rows are used twice.
         let repeat = self.half_chroma && self.rows_written % 2 == 1;
-        let fresh = if repeat { 1 } else { self.planes.len() };
-        for i in 0..fresh {
-            while self.planes[i].scaler.needs_row() {
-                if self.planes[i].next == self.planes[i].end {
-                    self.read_strip()?;
-                    continue;
-                }
-                let plane = &mut self.planes[i];
-                plane
-                    .scaler
-                    .push(&plane.rows[plane.next * plane.width..][..plane.width]);
-                plane.next += 1;
+        let fresh = if repeat { 1 } else { self.rows.len() };
+        for (i, row) in self.rows[..fresh].iter_mut().enumerate() {
+            while planes.planes[i].outputs[self.index].1.is_empty() {
+                planes.read_strip()?;
             }
-            let plane = &mut self.planes[i];
-            plane.scaler.pull(&mut plane.out);
+            row.clear();
+            row.extend_from_slice(planes.planes[i].outputs[self.index].1.take());
         }
         self.rows_written += 1;
-        match &self.planes[..] {
+        match &self.rows[..] {
             [y, cb, cr] if self.half_chroma => {
-                let samples = y.out.chunks(2).zip(&cb.out).zip(&cr.out);
+                let samples = y.chunks(2).zip(cb).zip(cr);
                 for (p, ((y, cb), cr)) in self.out.chunks_mut(6).zip(samples) {
                     for (p, y) in p.chunks_exact_mut(3).zip(y) {
                         p.copy_from_slice(&[*y, *cb, *cr]);
@@ -499,12 +515,12 @@ impl<T: BufRead + Seek> RowSource for PlanarResize<T> {
                 }
             }
             [y, cb, cr] => {
-                let samples = y.out.iter().zip(&cb.out).zip(&cr.out);
+                let samples = y.iter().zip(cb).zip(cr);
                 for (p, ((y, cb), cr)) in self.out.chunks_exact_mut(3).zip(samples) {
                     p.copy_from_slice(&[*y, *cb, *cr]);
                 }
             }
-            planes => self.out.copy_from_slice(&planes[0].out),
+            rows => self.out.copy_from_slice(&rows[0]),
         }
         Ok(&self.out)
     }

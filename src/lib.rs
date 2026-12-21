@@ -79,6 +79,7 @@ mod profile;
 mod reader;
 mod resize;
 mod row;
+mod split;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -91,13 +92,14 @@ use zune_core::bytestream::ZCursor;
 use alpha::{Flatten, Premultiply, Unpremultiply};
 use crop::{Crop, Rect};
 pub use error::{Error, Result};
-use jpeg::{JpegSource, ToRgb};
+use jpeg::{JpegSource, Target, ToRgb};
 use limits::{Budget, Limits};
 use orient::{Orient, Orientation};
 use png::PngSource;
 use reader::SeekBuffer;
 use resize::{Resize, Window};
 use row::{ImageInfo, PixelFormat, RowSource};
+use split::Want;
 
 /// How [`Pipeline::resize`] treats the requested box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,10 +147,49 @@ pub struct Info {
     pub has_alpha: bool,
 }
 
+/// One of several images to make from the same input. See
+/// [`Pipeline::to_bytes_many`].
+///
+/// It starts with the settings of the pipeline. What is set here replaces them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct Output {
+    resize: Option<(u32, u32, Fit)>,
+    format: Option<Format>,
+    quality: Option<u8>,
+}
+
+impl Output {
+    /// An image with the settings of the pipeline.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resize to this instead. See [`Pipeline::resize`].
+    pub fn resize(mut self, width: u32, height: u32, fit: Fit) -> Self {
+        self.resize = Some((width, height, fit));
+        self
+    }
+
+    /// Write JPEG with the given quality, from 1 to 100.
+    pub fn jpeg(mut self, quality: u8) -> Self {
+        self.format = Some(Format::Jpeg);
+        self.quality = Some(quality);
+        self
+    }
+
+    /// Write PNG.
+    pub fn png(mut self) -> Self {
+        self.format = Some(Format::Png);
+        self
+    }
+}
+
 /// All that is left is to encode.
 struct Job {
     source: Box<dyn RowSource>,
     format: Format,
+    quality: u8,
     /// The colour profile to write.
     profile: Option<Vec<u8>>,
 }
@@ -365,41 +406,70 @@ impl Pipeline {
     ///
     /// The file is written under a temporary name and renamed at the end, so a
     /// failure never leaves a broken file or damages an existing one.
-    pub fn save(mut self, path: impl AsRef<Path>) -> Result<()> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let path = path.as_ref();
-        if self.format.is_none() {
-            self.format = match path.extension() {
-                Some(e) if e.eq_ignore_ascii_case("png") => Some(Format::Png),
-                Some(e) if e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") => {
-                    Some(Format::Jpeg)
-                }
-                Some(e) => {
-                    return Err(Error::InvalidArgument(format!(
-                        "cannot tell the output format from the extension {e:?}; \
-                         use .jpg, .jpeg or .png, or call jpeg() or png()"
-                    )))
-                }
-                None => None,
-            };
-        }
-        let mut name = path
-            .file_name()
-            .ok_or_else(|| Error::InvalidArgument("output path has no file name".into()))?
-            .to_owned();
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        name.push(format!(".{}-{id}.tmp", std::process::id()));
-        let temp = path.with_file_name(name);
+    pub fn save(self, path: impl AsRef<Path>) -> Result<()> {
+        self.save_many([(path, Output::new())])
+    }
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        let result = self
-            .write_to(BufWriter::new(file))
-            .and_then(|()| Ok(fs::rename(&temp, path)?));
+    /// Run the pipeline once and write several images, each to its own path.
+    ///
+    /// This works like [`to_bytes_many`](Self::to_bytes_many) and
+    /// [`save`](Self::save). No file is put in place until all of them are
+    /// finished.
+    ///
+    /// ```no_run
+    /// use btrimg::{Fit, Output};
+    ///
+    /// btrimg::open("in.jpg").save_many([
+    ///     ("large.jpg", Output::new().resize(1600, 1600, Fit::Inside)),
+    ///     ("thumb.jpg", Output::new().resize(200, 200, Fit::Cover)),
+    /// ])?;
+    /// # Ok::<(), btrimg::Error>(())
+    /// ```
+    pub fn save_many<P: AsRef<Path>>(
+        self,
+        outputs: impl IntoIterator<Item = (P, Output)>,
+    ) -> Result<()> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut settings = Vec::new();
+        for (path, mut output) in outputs {
+            let path = path.as_ref().to_owned();
+            if output.format.or(self.format).is_none() {
+                output.format = format_of(&path)?;
+            }
+            let mut name = path
+                .file_name()
+                .ok_or_else(|| Error::InvalidArgument("output path has no file name".into()))?
+                .to_owned();
+            if files.iter().any(|(_, p)| *p == path) {
+                return Err(Error::InvalidArgument(format!(
+                    "two images would be written to {path:?}"
+                )));
+            }
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            name.push(format!(".{}-{id}.tmp", std::process::id()));
+            files.push((path.with_file_name(name), path));
+            settings.push(output);
+        }
+
+        let mut created = 0;
+        let result = (|| {
+            let mut writers = Vec::new();
+            for (temp, _) in &files {
+                let file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+                created += 1;
+                writers.push(BufWriter::new(file));
+            }
+            self.run(&settings, writers)?;
+            for (temp, path) in &files {
+                fs::rename(temp, path)?;
+            }
+            Ok(())
+        })();
         if result.is_err() {
-            let _ = fs::remove_file(&temp);
+            for (temp, _) in &files[..created] {
+                let _ = fs::remove_file(temp);
+            }
         }
         result
     }
@@ -415,99 +485,150 @@ impl Pipeline {
     ///
     /// Rows are written as they are finished, so `writer` may already have
     /// received part of the image when an error is returned.
-    pub fn write_to(mut self, mut writer: impl Write) -> Result<()> {
-        if !(1..=100).contains(&self.quality) {
+    pub fn write_to(self, writer: impl Write) -> Result<()> {
+        self.run(&[Output::new()], vec![writer])
+    }
+
+    /// Run the pipeline once and return several encoded images, in the order
+    /// asked for.
+    ///
+    /// The input is read and decoded only once, which is a good deal faster than
+    /// a pipeline for each. All but the largest image are held in memory before
+    /// they are encoded, which counts towards [`max_memory`](Self::max_memory).
+    ///
+    /// ```no_run
+    /// use btrimg::{Fit, Output};
+    ///
+    /// let images = btrimg::open("in.jpg").jpeg(80).to_bytes_many([
+    ///     Output::new().resize(1600, 1600, Fit::Inside),
+    ///     Output::new().resize(800, 800, Fit::Inside),
+    ///     Output::new().resize(200, 200, Fit::Cover).jpeg(70),
+    /// ])?;
+    /// assert_eq!(images.len(), 3);
+    /// # Ok::<(), btrimg::Error>(())
+    /// ```
+    pub fn to_bytes_many(self, outputs: impl IntoIterator<Item = Output>) -> Result<Vec<Vec<u8>>> {
+        let outputs: Vec<Output> = outputs.into_iter().collect();
+        let mut images = vec![Vec::new(); outputs.len()];
+        self.run(&outputs, images.iter_mut().collect())?;
+        Ok(images)
+    }
+
+    /// Makes all outputs, each for the writer in the same place.
+    fn run<W: Write>(mut self, outputs: &[Output], writers: Vec<W>) -> Result<()> {
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        let qualities = outputs.iter().map(|o| o.quality.unwrap_or(self.quality));
+        if qualities.into_iter().any(|q| !(1..=100).contains(&q)) {
             return Err(Error::InvalidArgument(
                 "JPEG quality must be 1 to 100".into(),
             ));
         }
         let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
-        let Job {
-            source,
-            format,
-            profile,
-        } = match input {
-            Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?))?,
-            Input::Bytes(b) => self.build(ZCursor::new(b))?,
+        let (jobs, first) = match input {
+            Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?), outputs)?,
+            Input::Bytes(b) => self.build(ZCursor::new(b), outputs)?,
         };
-        match format {
-            Format::Jpeg => jpeg::encode(source, self.quality, profile, &mut writer)?,
-            Format::Png => png::encode(source, profile, &mut writer)?,
+        let mut work: Vec<_> = jobs.into_iter().zip(writers).collect();
+        work.swap(0, first);
+        for (job, mut writer) in work {
+            match job.format {
+                Format::Jpeg => jpeg::encode(job.source, job.quality, job.profile, &mut writer)?,
+                Format::Png => png::encode(job.source, job.profile, &mut writer)?,
+            }
+            writer.flush()?;
         }
-        Ok(writer.flush()?)
+        Ok(())
     }
 
-    /// Chains the stages up to, but not including, the encoder.
-    fn build<R: BufRead + Seek + 'static>(&self, mut input: R) -> Result<Job> {
+    /// Chains the stages up to, but not including, the encoders. Also returns
+    /// which job has to run first. That one needs no memory for its result.
+    fn build<R: BufRead + Seek + 'static>(
+        &self,
+        mut input: R,
+        outputs: &[Output],
+    ) -> Result<(Vec<Job>, usize)> {
         let mut budget = Budget::new(self.limits);
         let from = sniff(&mut input)?;
-        let to = self.format.unwrap_or(from);
-        let (source, orientation, profile) = match from {
+        let formats: Vec<Format> = outputs
+            .iter()
+            .map(|o| o.format.or(self.format).unwrap_or(from))
+            .collect();
+        let quality = |i: usize| outputs[i].quality.unwrap_or(self.quality);
+        let (sources, first, orientation, profile) = match from {
             Format::Jpeg => {
-                let mut jpeg = JpegSource::new(input, to == Format::Jpeg, &mut budget)?;
+                let keep_ycbcr = formats.iter().all(|&f| f == Format::Jpeg);
+                let mut jpeg = JpegSource::new(input, keep_ycbcr, &mut budget)?;
                 let orientation = self.wanted_orientation(jpeg.orientation());
                 let profile = jpeg.profile();
-                let (rect, plan) = self.plan(jpeg.info(), orientation)?;
-                // Turning could split the repeated colour samples.
-                let half_chroma = to == Format::Jpeg
-                    && jpeg::halves_chroma(self.quality)
-                    && orientation == Orientation::default();
-                let source = match plan {
-                    Some(plan) if jpeg.is_planar() => {
-                        let ResizePlan {
-                            windows,
-                            width,
-                            height,
-                        } = plan.offset(rect);
-                        let resized = jpeg.into_resized(
-                            windows,
-                            width,
-                            height,
-                            half_chroma,
-                            self.fast_shrink,
-                            &mut budget,
-                        )?;
-                        if to == Format::Png && resized.info().format == PixelFormat::YCbCr {
-                            Box::new(ToRgb::new(resized)) as Box<dyn RowSource>
-                        } else {
-                            Box::new(resized)
-                        }
-                    }
-                    plan => self.crop_and_resize(
-                        jpeg.into_rows(&mut budget)?,
-                        rect,
-                        plan,
-                        to,
-                        &mut budget,
-                    )?,
+                let (rect, plans) = self.plan(jpeg.info(), orientation, outputs)?;
+                let first = largest(&plans, rect);
+                let resizes = plans.len() > 1 || plans[0].is_some();
+                let sources = if resizes && jpeg.is_planar() {
+                    let targets: Vec<Target> = plans
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, plan)| {
+                            let plan = plan.unwrap_or_else(|| ResizePlan::identity(rect));
+                            let plan = plan.offset(rect);
+                            Target {
+                                windows: plan.windows,
+                                width: plan.width,
+                                height: plan.height,
+                                // Turning could split the repeated colour samples.
+                                half_chroma: formats[i] == Format::Jpeg
+                                    && jpeg::halves_chroma(quality(i))
+                                    && orientation == Orientation::default(),
+                            }
+                        })
+                        .collect();
+                    jpeg.into_resized(&targets, first, self.fast_shrink, &mut budget)?
+                        .into_iter()
+                        .zip(&formats)
+                        .map(|(resized, &to)| {
+                            if to == Format::Png && resized.info().format == PixelFormat::YCbCr {
+                                Box::new(ToRgb::new(resized)) as Box<dyn RowSource>
+                            } else {
+                                Box::new(resized)
+                            }
+                        })
+                        .collect()
+                } else {
+                    let rows = jpeg.into_rows(&mut budget)?;
+                    self.crop_and_resize(rows, rect, plans, &formats, first, &mut budget)?
                 };
-                (source, orientation, profile)
+                (sources, first, orientation, profile)
             }
             Format::Png => {
                 let mut png = PngSource::new(input, &mut budget)?;
                 let orientation = self.wanted_orientation(png.orientation());
                 let profile = png.take_profile();
-                let (rect, plan) = self.plan(png.info(), orientation)?;
-                (
-                    self.crop_and_resize(png, rect, plan, to, &mut budget)?,
-                    orientation,
-                    profile,
-                )
+                let (rect, plans) = self.plan(png.info(), orientation, outputs)?;
+                let first = largest(&plans, rect);
+                let sources =
+                    self.crop_and_resize(png, rect, plans, &formats, first, &mut budget)?;
+                (sources, first, orientation, profile)
             }
         };
-        let mut source = source;
-        if orientation != Orientation::default() {
-            source = Box::new(Orient::new(source, orientation, &mut budget)?);
+        let mut jobs = Vec::with_capacity(sources.len());
+        for (i, (mut source, format)) in sources.into_iter().zip(formats).enumerate() {
+            if orientation != Orientation::default() {
+                source = Box::new(Orient::new(source, orientation, &mut budget)?);
+            }
+            debug_assert!(format == Format::Jpeg || source.info().format != PixelFormat::YCbCr);
+            let fits = |p: &&Vec<u8>| profile::fits(p, source.info().format);
+            let profile = profile.as_ref().filter(fits).cloned();
+            // The input, ours and the encoder's copy.
+            budget.claim(&[profile.as_ref().map_or(0, Vec::len), 3])?;
+            jobs.push(Job {
+                source,
+                format,
+                quality: quality(i),
+                profile,
+            });
         }
-        debug_assert!(to == Format::Jpeg || source.info().format != PixelFormat::YCbCr);
-        let profile = profile.filter(|p| profile::fits(p, source.info().format));
-        // The input, ours and the encoder's copy.
-        budget.claim(&[profile.as_ref().map_or(0, Vec::len), 3])?;
-        Ok(Job {
-            source,
-            format: to,
-            profile,
-        })
+        Ok((jobs, first))
     }
 }
 
@@ -520,7 +641,7 @@ impl Pipeline {
         }
     }
 
-    /// The part of the stored image to use, and how to resize it if needed.
+    /// The part of the stored image to use, and how to resize it for each output.
     ///
     /// The crop and target sizes describe the upright picture. Turning it is
     /// cheapest at the end, so they are converted to the stored layout.
@@ -528,7 +649,8 @@ impl Pipeline {
         &self,
         info: ImageInfo,
         orientation: Orientation,
-    ) -> Result<(Rect, Option<ResizePlan>)> {
+        outputs: &[Output],
+    ) -> Result<(Rect, Vec<Option<ResizePlan>>)> {
         let stored = (info.width, info.height);
         let rect = match self.crop {
             Some(crop) => orientation.to_stored(crop_rect(crop, orientation.swap(stored))?, stored),
@@ -540,37 +662,80 @@ impl Pipeline {
             },
         };
         let size = (rect.width, rect.height);
-        let plan = match self.resize {
-            Some((w, h, fit)) => {
-                let (w, h) = orientation.swap((w, h));
-                Some(plan_resize(size, (w, h, fit), self.enlarge)?).filter(|p| !p.is_identity(size))
-            }
-            None => None,
-        };
-        Ok((rect, plan))
+        let mut plans = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            plans.push(match output.resize.or(self.resize) {
+                Some((w, h, fit)) => {
+                    let (w, h) = orientation.swap((w, h));
+                    let plan = plan_resize(size, (w, h, fit), self.enlarge)?;
+                    Some(plan).filter(|p| !p.is_identity(size))
+                }
+                None => None,
+            });
+        }
+        Ok((rect, plans))
     }
 
     fn crop_and_resize(
         &self,
         source: impl RowSource + 'static,
         rect: Rect,
-        plan: Option<ResizePlan>,
-        to: Format,
+        plans: Vec<Option<ResizePlan>>,
+        formats: &[Format],
+        first: usize,
         budget: &mut Budget,
-    ) -> Result<Box<dyn RowSource>> {
+    ) -> Result<Vec<Box<dyn RowSource>>> {
         let info = source.info();
         let mut source: Box<dyn RowSource> = Box::new(source);
         if (rect.width, rect.height) != (info.width, info.height) {
             source = Box::new(Crop::new(source, rect));
         }
-        if to == Format::Jpeg && info.format.has_alpha() {
-            source = Box::new(Flatten::new(source, self.background));
+        let background = |to| (to == Format::Jpeg).then_some(self.background);
+        if plans.len() > 1 {
+            let wants: Vec<Want> = plans
+                .into_iter()
+                .zip(formats)
+                .map(|(plan, &to)| Want {
+                    background: background(to),
+                    resize: plan.map(|p| (p.windows, p.width, p.height)),
+                })
+                .collect();
+            return split::split(source, &wants, first, budget);
         }
-        match plan {
-            Some(plan) => resize(source, plan, budget),
-            None => Ok(source),
+        if let (true, Some(background)) = (info.format.has_alpha(), background(formats[0])) {
+            source = Box::new(Flatten::new(source, background));
         }
+        if let Some(plan) = plans.into_iter().flatten().next() {
+            source = resize(source, plan, budget)?;
+        }
+        Ok(vec![source])
     }
+}
+
+/// The output format that the extension of a path stands for, if it has one.
+fn format_of(path: &Path) -> Result<Option<Format>> {
+    let Some(e) = path.extension() else {
+        return Ok(None);
+    };
+    if e.eq_ignore_ascii_case("png") {
+        Ok(Some(Format::Png))
+    } else if e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") {
+        Ok(Some(Format::Jpeg))
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "cannot tell the output format from the extension {e:?}; \
+             use .jpg, .jpeg or .png, or call jpeg() or png()"
+        )))
+    }
+}
+
+/// The plan with the most pixels.
+fn largest(plans: &[Option<ResizePlan>], rect: Rect) -> usize {
+    let pixels = |i: &usize| match &plans[*i] {
+        Some(p) => p.width * p.height,
+        None => rect.width * rect.height,
+    };
+    (0..plans.len()).max_by_key(pixels).unwrap_or(0)
 }
 
 fn sniff<R: Read + Seek>(input: &mut R) -> Result<Format> {
@@ -629,6 +794,15 @@ struct ResizePlan {
 }
 
 impl ResizePlan {
+    /// Keeps every pixel of the cropped image.
+    fn identity(rect: Rect) -> Self {
+        Self {
+            windows: (Window::whole(rect.width), Window::whole(rect.height)),
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+
     /// Moves a plan made for a cropped image onto the whole one.
     fn offset(mut self, rect: Rect) -> Self {
         for (window, by) in [(&mut self.windows.0, rect.x), (&mut self.windows.1, rect.y)] {
