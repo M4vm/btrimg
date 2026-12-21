@@ -10,7 +10,10 @@ categories = ["multimedia::images"]
 exclude = ["/bench", "/fuzz", "/.github"]
 
 [dependencies]
+# The feature also makes `png` compress with zlib-rs, which is twice as fast.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+memchr = "2"
 png = "0.18.1"
 zune-core = "0.5.4"
 zune-jpeg = "0.5.17"

@@ -33,12 +33,15 @@
 //! channel without a palette. Only the first frame of an animated PNG is used.
 
 mod alpha;
+mod baseline;
 mod crop;
 mod error;
+mod idct;
 mod jpeg;
 mod limits;
 mod orient;
 mod png;
+mod profile;
 mod reader;
 mod resize;
 mod row;
@@ -85,6 +88,14 @@ enum Format {
     Png,
 }
 
+/// All that is left is to encode.
+struct Job {
+    source: Box<dyn RowSource>,
+    format: Format,
+    /// The colour profile to write.
+    profile: Option<Vec<u8>>,
+}
+
 /// Start from a JPEG or PNG file. It is opened when the output is written.
 pub fn open(path: impl AsRef<Path>) -> Pipeline {
     Pipeline::new(Input::Path(path.as_ref().to_owned()))
@@ -103,6 +114,7 @@ pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Pipeline {
 pub struct Pipeline {
     input: Input,
     auto_orient: bool,
+    fast_shrink: bool,
     crop: Option<(u32, u32, u32, u32)>,
     resize: Option<(u32, u32, Fit)>,
     background: [u8; 3],
@@ -116,6 +128,7 @@ impl Pipeline {
         Self {
             input,
             auto_orient: true,
+            fast_shrink: true,
             crop: None,
             resize: None,
             background: [255; 3],
@@ -146,8 +159,18 @@ impl Pipeline {
         self
     }
 
+    /// Whether JPEGs may be partly shrunk while decoding, when the output is much
+    /// smaller. On by default. It is a good deal faster, and the difference is
+    /// far smaller than what saving as JPEG loses. Turn it off for the most exact
+    /// resize.
+    pub fn fast_shrink(mut self, on: bool) -> Self {
+        self.fast_shrink = on;
+        self
+    }
+
     /// The colour put behind transparent images when writing JPEG, as red,
-    /// green, blue. The default is white.
+    /// green, blue. The default is white. It is in the image's own colour space,
+    /// if it has a colour profile.
     pub fn background(mut self, rgb: [u8; 3]) -> Self {
         self.background = rgb;
         self
@@ -243,29 +266,31 @@ impl Pipeline {
             ));
         }
         let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
-        let (source, format) = match input {
+        let Job {
+            source,
+            format,
+            profile,
+        } = match input {
             Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?))?,
             Input::Bytes(b) => self.build(ZCursor::new(b))?,
         };
         match format {
-            Format::Jpeg => jpeg::encode(source, self.quality, &mut writer)?,
-            Format::Png => png::encode(source, &mut writer)?,
+            Format::Jpeg => jpeg::encode(source, self.quality, profile, &mut writer)?,
+            Format::Png => png::encode(source, profile, &mut writer)?,
         }
         Ok(writer.flush()?)
     }
 
     /// Chains the stages up to, but not including, the encoder.
-    fn build<R: BufRead + Seek + 'static>(
-        &self,
-        mut input: R,
-    ) -> Result<(Box<dyn RowSource>, Format)> {
+    fn build<R: BufRead + Seek + 'static>(&self, mut input: R) -> Result<Job> {
         let mut budget = Budget::new(self.limits);
         let from = sniff(&mut input)?;
         let to = self.format.unwrap_or(from);
-        let (source, orientation) = match from {
+        let (source, orientation, profile) = match from {
             Format::Jpeg => {
                 let mut jpeg = JpegSource::new(input, to == Format::Jpeg, &mut budget)?;
                 let orientation = self.wanted_orientation(jpeg.orientation());
+                let profile = jpeg.profile();
                 let (rect, plan) = self.plan(jpeg.info(), orientation)?;
                 // Turning could split the repeated colour samples.
                 let half_chroma = to == Format::Jpeg
@@ -278,8 +303,14 @@ impl Pipeline {
                             width,
                             height,
                         } = plan.offset(rect);
-                        let resized =
-                            jpeg.into_resized(windows, width, height, half_chroma, &mut budget)?;
+                        let resized = jpeg.into_resized(
+                            windows,
+                            width,
+                            height,
+                            half_chroma,
+                            self.fast_shrink,
+                            &mut budget,
+                        )?;
                         if to == Format::Png && resized.info().format == PixelFormat::YCbCr {
                             Box::new(ToRgb::new(resized)) as Box<dyn RowSource>
                         } else {
@@ -294,15 +325,17 @@ impl Pipeline {
                         &mut budget,
                     )?,
                 };
-                (source, orientation)
+                (source, orientation, profile)
             }
             Format::Png => {
-                let png = PngSource::new(input, &mut budget)?;
+                let mut png = PngSource::new(input, &mut budget)?;
                 let orientation = self.wanted_orientation(png.orientation());
+                let profile = png.take_profile();
                 let (rect, plan) = self.plan(png.info(), orientation)?;
                 (
                     self.crop_and_resize(png, rect, plan, to, &mut budget)?,
                     orientation,
+                    profile,
                 )
             }
         };
@@ -311,7 +344,14 @@ impl Pipeline {
             source = Box::new(Orient::new(source, orientation, &mut budget)?);
         }
         debug_assert!(to == Format::Jpeg || source.info().format != PixelFormat::YCbCr);
-        Ok((source, to))
+        let profile = profile.filter(|p| profile::fits(p, source.info().format));
+        // The input, ours and the encoder's copy.
+        budget.claim(&[profile.as_ref().map_or(0, Vec::len), 3])?;
+        Ok(Job {
+            source,
+            format: to,
+            profile,
+        })
     }
 }
 

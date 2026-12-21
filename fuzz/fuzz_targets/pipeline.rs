@@ -24,6 +24,6 @@ fuzz_target!(|data: &[u8]| {
         1 => p.jpeg(quality),
         _ => p,
     };
-    p = p.auto_orient(flags & 16 == 0);
+    p = p.auto_orient(flags & 16 == 0).fast_shrink(flags & 32 == 0);
     let _ = p.to_bytes();
 });

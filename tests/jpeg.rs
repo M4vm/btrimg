@@ -225,3 +225,53 @@ fn a_crop_never_shows_what_was_cut_off() {
         }
     }
 }
+
+/// Shrinking while decoding must not move or darken anything.
+#[test]
+fn fast_shrink_stays_close_to_the_exact_resize() {
+    let (w, h) = (1203usize, 901usize);
+    let mut rgb = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let (x, y) = (x as f64, y as f64);
+            let wave = |a: f64, b: f64| (128.0 + 100.0 * (x / a + y / b).sin()) as u8;
+            rgb.extend([wave(30.0, 50.0), wave(-45.0, 25.0), wave(60.0, -35.0)]);
+        }
+    }
+    let mut src = Vec::new();
+    let mut encoder = Encoder::new(&mut src, 95);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+    encoder
+        .encode(&rgb, w as u16, h as u16, ColorType::Rgb)
+        .unwrap();
+    for width in [40, 75, 150, 300] {
+        for crop in [None, Some((101, 53, 803, 605))] {
+            let make = |fast| {
+                let mut p = btrimg::from_bytes(&src[..]).fast_shrink(fast);
+                if let Some((x, y, w, h)) = crop {
+                    p = p.crop(x, y, w, h);
+                }
+                let png = p.resize(width, 1000, Fit::Inside).png().to_bytes().unwrap();
+                let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+                    .read_info()
+                    .unwrap();
+                let mut out = vec![0; reader.output_buffer_size().unwrap()];
+                reader.next_frame(&mut out).unwrap();
+                out
+            };
+            let (fast, exact) = (make(true), make(false));
+            assert_eq!(fast.len(), exact.len());
+            // The outermost blocks can hang over the edge, which blurs it a little.
+            let (w, h) = (width as usize, fast.len() / 3 / width as usize);
+            for (i, (a, b)) in fast.iter().zip(&exact).enumerate() {
+                let (x, y) = (i / 3 % w, i / 3 / w);
+                let inside = (2..w - 2).contains(&x) && (2..h - 2).contains(&y);
+                let limit = if inside { 4 } else { 8 };
+                assert!(
+                    a.abs_diff(*b) <= limit,
+                    "{width} {crop:?} at {x},{y}: {a} vs {b}"
+                );
+            }
+        }
+    }
+}

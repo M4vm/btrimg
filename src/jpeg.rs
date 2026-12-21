@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::io::Write;
+use std::io::{BufRead, Seek, SeekFrom, Write};
 
 use jpeg_encoder::{
     ChromaSubsamplingMethod, Encoder, EncodingError, ImageBuffer, JpegColorType, SamplingFactor,
@@ -9,6 +9,7 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::{JpegDecoder, PlaneInfo, RawImcuRowStatus, SampleRatios, ScanlineReadStatus};
 
+use crate::baseline::{self, Header, Request};
 use crate::limits::Budget;
 use crate::orient::Orientation;
 use crate::resize::{Scaler, Window};
@@ -21,6 +22,8 @@ const STRIP_ROWS: usize = 16;
 
 pub(crate) struct JpegSource<T: ZByteReaderTrait> {
     decoder: JpegDecoder<T>,
+    /// Set when our own faster decoder can take this file.
+    baseline: Option<Header>,
     info: ImageInfo,
     orientation: Orientation,
     /// Extra memory that reading by rows takes, as factors.
@@ -34,10 +37,12 @@ fn decode_error(e: impl std::fmt::Debug) -> Error {
     Error::Decode(format!("{e:?}"))
 }
 
-impl<T: ZByteReaderTrait> JpegSource<T> {
+impl<T: BufRead + Seek> JpegSource<T> {
     /// Colour images come out as YCbCr when `keep_ycbcr` is set and the file
     /// allows it, otherwise as RGB.
-    pub(crate) fn new(reader: T, keep_ycbcr: bool, budget: &mut Budget) -> Result<Self> {
+    pub(crate) fn new(mut reader: T, keep_ycbcr: bool, budget: &mut Budget) -> Result<Self> {
+        let baseline = Header::read(&mut reader)?;
+        reader.seek(SeekFrom::Start(0))?;
         // Size is checked below, against our own limits.
         let options = DecoderOptions::default()
             .set_max_width(65535)
@@ -91,6 +96,8 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
             .map_or(Orientation::default(), |e| Orientation::from_exif(e));
         Ok(Self {
             decoder,
+            baseline: baseline
+                .filter(|h| (h.width, h.height, h.components.len()) == (width, height, components)),
             info,
             orientation,
             row_buffer,
@@ -110,6 +117,11 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
 
     pub(crate) fn orientation(&self) -> Orientation {
         self.orientation
+    }
+
+    /// The colour profile. Not checked.
+    pub(crate) fn profile(&self) -> Option<Vec<u8>> {
+        self.decoder.icc_profile()
     }
 }
 
@@ -178,7 +190,7 @@ impl<T: ZByteReaderTrait> RowSource for JpegSource<T> {
 /// Most photos store colour at half size. Resizing the planes as stored skips
 /// enlarging them first, and halves the samples to filter.
 pub(crate) struct PlanarResize<T: ZByteReaderTrait> {
-    decoder: JpegDecoder<T>,
+    decoder: PlaneDecoder<T>,
     info: ImageInfo,
     planes: Vec<Plane>,
     /// Colour is made at half size and each sample used for 2x2 pixels.
@@ -187,8 +199,14 @@ pub(crate) struct PlanarResize<T: ZByteReaderTrait> {
     out: Vec<u8>,
 }
 
+enum PlaneDecoder<T: ZByteReaderTrait> {
+    Baseline(Box<baseline::Decoder<T>>),
+    Zune(Box<JpegDecoder<T>>),
+}
+
 struct Plane {
     scaler: Scaler,
+    /// Samples per decoded row, including any padding.
     width: usize,
     /// Rows per decoded strip.
     strip_rows: usize,
@@ -216,7 +234,7 @@ impl Plane {
     }
 }
 
-impl<T: ZByteReaderTrait> JpegSource<T> {
+impl<T: BufRead + Seek> JpegSource<T> {
     /// Whether `into_resized` can handle this file.
     pub(crate) fn is_planar(&mut self) -> bool {
         let components = self.decoder.raw_output().num_components();
@@ -232,55 +250,79 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
     /// With `half_chroma`, colour is computed at half size and repeated. An
     /// encoder that halves it anyway gets the same samples back, for a quarter
     /// of the work.
+    ///
+    /// With `shrink`, blocks may be decoded at reduced size when the output is
+    /// much smaller. See [`block_size`].
     pub(crate) fn into_resized(
         mut self,
         windows: (Window, Window),
         width: usize,
         height: usize,
         half_chroma: bool,
+        shrink: bool,
         budget: &mut Budget,
     ) -> Result<PlanarResize<T>> {
-        let raw = self.decoder.raw_output();
-        let count = raw.num_components().unwrap_or(0);
-        let layout = raw
-            .layout()
-            .ok_or_else(|| Error::Decode("missing plane layout".into()))?;
-        drop(raw);
-        let layout = &layout[..count];
-        let max = |f: fn(&PlaneInfo) -> usize| layout.iter().map(f).max().unwrap_or(1);
-        let h_max = max(|p| p.horizontal_sampling_factor);
-        let v_max = max(|p| p.vertical_sampling_factor);
+        // Samples per MCU, or relative to the other planes.
+        let factors: Vec<(usize, usize)> = match &self.baseline {
+            Some(header) => header.components.iter().map(|c| (c.h, c.v)).collect(),
+            None => {
+                let raw = self.decoder.raw_output();
+                let count = raw.num_components().unwrap_or(0);
+                let layout = raw
+                    .layout()
+                    .ok_or_else(|| Error::Decode("missing plane layout".into()))?;
+                let factors =
+                    |p: &PlaneInfo| (p.horizontal_sampling_factor, p.vertical_sampling_factor);
+                layout[..count].iter().map(factors).collect()
+            }
+        };
+        let h_max = factors.iter().map(|f| f.0).max().unwrap_or(1);
+        let v_max = factors.iter().map(|f| f.1).max().unwrap_or(1);
+        let mcu_columns = self.info.width.div_ceil(8 * h_max);
 
-        let mut planes = Vec::with_capacity(count);
-        for (i, p) in layout.iter().enumerate() {
+        let mut planes = Vec::with_capacity(factors.len());
+        let mut requests = Vec::with_capacity(factors.len());
+        for (i, &(h, v)) in factors.iter().enumerate() {
             let halve = half_chroma && i > 0;
             let (width, height, windows) = if halve {
                 // An odd side rounds up, so the last sample reaches past it.
                 let half = |n: usize, w: Window| {
                     let m = n.div_ceil(2);
-                    (
-                        m,
-                        Window {
-                            len: w.len * (2 * m) as f64 / n as f64,
-                            ..w
-                        },
-                    )
+                    let len = w.len * (2 * m) as f64 / n as f64;
+                    (m, Window { len, ..w })
                 };
                 let ((w, columns), (h, lines)) = (half(width, windows.0), half(height, windows.1));
                 (w, h, (columns, lines))
             } else {
                 (width, height, windows)
             };
-            let windows = (
-                scale_window(windows.0, p.horizontal_sampling_factor, h_max, p.width),
-                scale_window(windows.1, p.vertical_sampling_factor, v_max, p.height),
-            );
-            let strip_rows = p.vertical_sampling_factor * 8;
+            let size = if shrink && self.baseline.is_some() {
+                let ratio = |w: Window, factor: usize, max: usize, out: usize| {
+                    w.len * factor as f64 / max as f64 / out as f64
+                };
+                block_size(
+                    ratio(windows.0, h, h_max, width).min(ratio(windows.1, v, v_max, height)),
+                )
+            } else {
+                8
+            };
+            let columns = scale_window(windows.0, self.info.width, h * size, h_max * 8);
+            let lines = scale_window(windows.1, self.info.height, v * size, v_max * 8);
+            let stride = match &self.baseline {
+                Some(_) => mcu_columns * h * size,
+                None => (self.info.width * h).div_ceil(h_max),
+            };
+            let strip_rows = v * size;
             // One strip and about as much again in rows left over.
-            budget.claim(&[p.width, strip_rows, 2])?;
+            budget.claim(&[stride, strip_rows, 2])?;
+            requests.push(Request {
+                size,
+                columns: columns.from..columns.to,
+                rows: lines.from..lines.to,
+            });
             planes.push(Plane {
-                scaler: Scaler::new(p.width, 1, windows, width, height, budget)?,
-                width: p.width,
+                scaler: Scaler::new(stride, 1, (columns, lines), width, height, budget)?,
+                width: stride,
                 strip_rows,
                 rows: Vec::new(),
                 next: 0,
@@ -288,7 +330,7 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
                 out: vec![0; width],
             });
         }
-        let format = match (count, half_chroma) {
+        let format = match (planes.len(), half_chroma) {
             (1, _) => PixelFormat::Luma,
             (_, false) => PixelFormat::YCbCr,
             (_, true) => PixelFormat::YCbCrRepeated,
@@ -298,8 +340,15 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
             height,
             format,
         };
+        let decoder = match self.baseline {
+            Some(header) => {
+                let input = self.decoder.into_inner();
+                PlaneDecoder::Baseline(Box::new(baseline::Decoder::new(input, header, requests)?))
+            }
+            None => PlaneDecoder::Zune(Box::new(self.decoder)),
+        };
         Ok(PlanarResize {
-            decoder: self.decoder,
+            decoder,
             info,
             planes,
             half_chroma,
@@ -309,39 +358,72 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
     }
 }
 
-/// Converts a window from image pixels to the samples of a plane that stores
-/// `factor` samples for every `max` pixels.
-fn scale_window(window: Window, factor: usize, max: usize, len: usize) -> Window {
-    let ratio = factor as f64 / max as f64;
+/// How large to decode each 8x8 block of a plane that will be made `ratio` times
+/// smaller: 8, 4, 2 or 1 samples a side.
+///
+/// Lanczos gives better results than the block transform, so it is always left
+/// a good part of the work. Doing the rest while decoding saves time.
+fn block_size(ratio: f64) -> usize {
+    const LEFT: f64 = 1.75;
+    [8.0, 4.0, 2.0]
+        .into_iter()
+        .find(|n| ratio >= n * LEFT)
+        .map_or(8, |n| 8 / n as usize)
+}
+
+/// Converts a window of a `full` pixel wide image to the samples of a plane that
+/// stores `num` samples for every `den` pixels.
+fn scale_window(window: Window, full: usize, num: usize, den: usize) -> Window {
+    let ratio = num as f64 / den as f64;
+    // Samples on the edge of a crop also show what was cut off, so leave them
+    // out unless there is nothing else.
+    let outer = (window.from * num / den, (window.to * num).div_ceil(den));
+    let inner = (
+        (window.from * num).div_ceil(den),
+        if window.to == full {
+            outer.1
+        } else {
+            window.to * num / den
+        },
+    );
+    let (from, to) = if inner.0 < inner.1 { inner } else { outer };
     Window {
         start: window.start * ratio,
         len: window.len * ratio,
-        from: window.from * factor / max,
-        to: (window.to * factor).div_ceil(max).min(len),
+        from,
+        to,
     }
 }
 
-impl<T: ZByteReaderTrait> PlanarResize<T> {
+impl<T: BufRead + Seek> PlanarResize<T> {
     fn read_strip(&mut self) -> Result<()> {
         let strides: Vec<usize> = self.planes.iter().map(|p| p.width).collect();
         let mut targets: Vec<&mut [u8]> = self.planes.iter_mut().map(Plane::make_room).collect();
-        let status = self
-            .decoder
-            .raw_output()
-            .decode_next_imcu_row(&mut targets, &strides);
-        match status.map_err(decode_error)? {
-            RawImcuRowStatus::RowReady { rows_written } => {
-                for (plane, rows) in self.planes.iter_mut().zip(rows_written) {
-                    plane.end += rows;
-                }
+        match &mut self.decoder {
+            PlaneDecoder::Baseline(decoder) => {
+                decoder.next_row(&mut targets)?;
+                self.planes.iter_mut().for_each(|p| p.end += p.strip_rows);
                 Ok(())
             }
-            _ => Err(Error::Decode("unexpected end of image data".into())),
+            PlaneDecoder::Zune(decoder) => {
+                let status = decoder
+                    .raw_output()
+                    .decode_next_imcu_row(&mut targets, &strides);
+                match status.map_err(decode_error)? {
+                    RawImcuRowStatus::RowReady { rows_written } => {
+                        for (plane, rows) in self.planes.iter_mut().zip(rows_written) {
+                            plane.end += rows;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Error::Decode("unexpected end of image data".into())),
+                }
+            }
         }
     }
 }
 
-impl<T: ZByteReaderTrait> RowSource for PlanarResize<T> {
+impl<T: BufRead + Seek> RowSource for PlanarResize<T> {
     fn info(&self) -> ImageInfo {
         self.info
     }
@@ -532,7 +614,12 @@ pub(crate) fn halves_chroma(quality: u8) -> bool {
 }
 
 /// `source` must not have alpha.
-pub(crate) fn encode<S: RowSource, W: Write>(source: S, quality: u8, writer: W) -> Result<()> {
+pub(crate) fn encode<S: RowSource, W: Write>(
+    source: S,
+    quality: u8,
+    profile: Option<Vec<u8>>,
+    writer: W,
+) -> Result<()> {
     let info = source.info();
     debug_assert!(!info.format.has_alpha());
     let side = |n: usize| {
@@ -551,6 +638,11 @@ pub(crate) fn encode<S: RowSource, W: Write>(source: S, quality: u8, writer: W) 
         }),
     };
     let mut encoder = Encoder::new(writer, quality);
+    if let Some(profile) = profile {
+        encoder
+            .add_icc_profile(&profile)
+            .map_err(|e| Error::Encode(e.to_string()))?;
+    }
     encoder.set_sampling_factor(if halves_chroma(quality) {
         SamplingFactor::F_2_2
     } else {
