@@ -38,7 +38,7 @@ btrimg::open("in.jpg")
 |---|---|---|---|
 | JPEG to JPEG, 800x533 | 46 ms, 5 MB | 118 ms, 84 MB | 77 ms, 99 MB |
 | JPEG to JPEG, 3000x2000 | 124 ms, 6 MB | 202 ms, 125 MB | 165 ms, 239 MB |
-| Progressive JPEG to JPEG, 800x533 | 317 ms, 76 MB | 346 ms, 153 MB | 241 ms, 190 MB |
+| Progressive JPEG to JPEG, 800x533 | 73 ms, 14 MB | 345 ms, 153 MB | 243 ms, 190 MB |
 | PNG to PNG, 800x533 | 276 ms, 6 MB | 264 ms, 84 MB | 291 ms, 143 MB |
 | JPEG to JPEG, 800x533, 8 at once | 108 img/s, 9 MB | 35 img/s, 641 MB | 62 img/s, 255 MB |
 
@@ -46,9 +46,10 @@ The JPEG has its colour stored at half size (4:2:0), as phones and most
 software do. Memory is the peak for the whole
 process; about 70 MB of sharp's figure is Node itself.
 
-Ordinary JPEGs are partly shrunk while they are decoded when the output is much
-smaller, as sharp does too. On test photos the difference from an exact resize
-was 45 to 56 dB, against 31 to 34 dB for saving at quality 80. Turn it off with
+JPEGs are partly shrunk while they are decoded when the output is much smaller,
+as sharp does too. For progressive ones that also skips the scans that add the
+last bit of precision. On test photos the difference from an exact resize was 40
+to 56 dB, against 31 to 35 dB for saving at quality 80. Turn it off with
 `fast_shrink(false)`.
 
 Run them yourself with the programs in `bench/`; usage is at the top of each
@@ -61,8 +62,9 @@ are for 24 MP:
 
 | Case | Memory |
 |---|---|
-| Progressive JPEG, when resized | 70 MB (140 MB if colour is stored at full size) |
-| Progressive JPEG at full size, or JPEG with one scan per colour | double that |
+| Progressive JPEG, or one with a scan per colour, resized to 800 px | 10 MB |
+| The same, resized to over about 30% of the width | 76 MB (150 MB if colour is stored at full size) |
+| The same, not resized | 140 MB (double if colour is stored at full size) |
 | Interlaced PNG | 70 MB |
 | Photo stored rotated, when resized | the size of the output |
 | Photo stored rotated, at full size | 70 MB |
@@ -78,7 +80,10 @@ are for 24 MP:
 - PNG output is always 8 bits per channel and never uses a palette.
 - Fast code exists for x86-64 with AVX2 and for 64-bit ARM. The ARM version is
   tested but has not been benchmarked. Other CPUs use slower portable code.
-- Progressive JPEGs use a slower decoder (`zune-jpeg`), and sharp is faster there.
+- Unusual JPEGs (CMYK, irregular scans) use a slower decoder, `zune-jpeg`. So do
+  progressive ones that are not resized.
+- Damage in a part of a progressive JPEG that the output does not need goes
+  unnoticed.
 - One thread per image. Run several pipelines at once to use more cores.
 
 ## Fuzzing

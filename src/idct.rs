@@ -14,6 +14,7 @@ pub(crate) fn x86_64_v3() -> bool {
         && std::arch::is_x86_feature_detected!("bmi1")
         && std::arch::is_x86_feature_detected!("bmi2")
         && std::arch::is_x86_feature_detected!("lzcnt")
+        && std::arch::is_x86_feature_detected!("popcnt")
 }
 
 /// Transforms a block to `size` by `size` samples at the start of `out`. `last`

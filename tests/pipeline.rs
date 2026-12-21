@@ -303,15 +303,18 @@ fn limits_refuse_images_that_need_whole_image_buffers() {
     };
     let baseline = jpeg_with(|_| {});
     assert!(limited(&baseline).is_ok());
-    // Both of these make the decoder keep every coefficient.
+    // Both of these need the whole image in memory, at 1 to 8 samples per block.
     let progressive = jpeg_with(|e| e.set_progressive(true));
     let separate_scans = jpeg_with(|e| e.set_optimized_huffman_tables(true));
     for jpeg in [&progressive, &separate_scans] {
-        assert!(matches!(limited(jpeg), Err(Error::LimitExceeded(_))));
-        assert!(btrimg::from_bytes(&jpeg[..])
-            .resize(50, 50, Fit::Fill)
-            .to_bytes()
-            .is_ok());
+        // Little of it when much smaller, and all of it otherwise.
+        assert!(limited(jpeg).is_ok());
+        let large = |p: btrimg::Pipeline| p.resize(800, 800, Fit::Fill);
+        let refused = large(btrimg::from_bytes(&jpeg[..]))
+            .max_memory(2 << 20)
+            .to_bytes();
+        assert!(matches!(refused, Err(Error::LimitExceeded(_))));
+        assert!(large(btrimg::from_bytes(&jpeg[..])).to_bytes().is_ok());
     }
 
     // Turning needs only the small output, unless there is no resize.
