@@ -25,7 +25,9 @@ pub(crate) struct PngSource<R: BufRead + Seek> {
 fn decode_error(e: DecodingError) -> Error {
     match e {
         DecodingError::IoError(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => Error::Io(e),
-        DecodingError::LimitsExceeded => Error::LimitExceeded("PNG metadata is too large".into()),
+        DecodingError::LimitsExceeded => {
+            Error::LimitExceeded("the PNG or its metadata is too large".into())
+        }
         e => Error::Decode(e.to_string()),
     }
 }

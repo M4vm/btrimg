@@ -33,6 +33,13 @@ impl Orientation {
         }
     }
 
+    /// The EXIF value, from 1 to 8.
+    pub(crate) fn exif_value(self) -> u8 {
+        (1..=8)
+            .find(|&v| Self::from_exif_value(v.into()) == self)
+            .unwrap_or(1)
+    }
+
     /// Reads the orientation tag from an EXIF block. Damaged EXIF data is
     /// common, so anything unreadable means upright.
     pub(crate) fn from_exif(exif: &[u8]) -> Self {
