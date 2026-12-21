@@ -140,3 +140,88 @@ fn bad_input_is_an_error_not_a_panic() {
         .to_bytes();
     assert!(matches!(size, Err(Error::InvalidArgument(_))));
 }
+
+/// Brightness, blue and red all change smoothly, so a colour plane that is
+/// shifted or scaled wrongly shows up.
+fn colour_ramp(w: usize, h: usize, sampling: jpeg_encoder::SamplingFactor) -> Vec<u8> {
+    let px: Vec<u8> = (0..h)
+        .flat_map(|y| {
+            (0..w).flat_map(move |x| ramp((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64))
+        })
+        .map(|v| v.round() as u8)
+        .collect();
+    let mut out = Vec::new();
+    let mut enc = Encoder::new(&mut out, 97);
+    enc.set_sampling_factor(sampling);
+    enc.set_chroma_subsampling_method(jpeg_encoder::ChromaSubsamplingMethod::Average);
+    enc.encode(&px, w as u16, h as u16, ColorType::Rgb).unwrap();
+    out
+}
+
+fn ramp(x: f64, y: f64) -> [f64; 3] {
+    [40.0 + 170.0 * x, 40.0 + 170.0 * y, 210.0 - 170.0 * x]
+}
+
+#[test]
+fn every_colour_layout_resizes_in_place() {
+    use jpeg_encoder::SamplingFactor::*;
+    for sampling in [F_1_1, F_2_1, F_1_2, F_2_2, F_4_1, F_4_2, F_1_4, F_2_4] {
+        for (sw, sh) in [(320, 240), (333, 219)] {
+            let src = colour_ramp(sw, sh, sampling);
+            for (w, h) in [(160, 120), (77, 51), (33, 200), (331, 218), (401, 303)] {
+                // Quality 85 stores colour at half size and 95 at full size.
+                for quality in [85, 95] {
+                    let out = btrimg::from_bytes(&src[..])
+                        .resize(w, h, Fit::Fill)
+                        .jpeg(quality);
+                    let (gw, gh, px) = decode(&out.to_bytes().unwrap());
+                    assert_eq!((gw, gh), (w as usize, h as usize));
+                    for y in 0..gh {
+                        for x in 0..gw {
+                            let want =
+                                ramp((x as f64 + 0.5) / gw as f64, (y as f64 + 0.5) / gh as f64);
+                            for (g, e) in px[(y * gw + x) * 3..].iter().zip(want) {
+                                assert!(
+                                    (f64::from(*g) - e).abs() < 14.0,
+                                    "{sampling:?} {sw}x{sh}->{w}x{h} q{quality} at {x},{y}: {g} vs {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_crop_never_shows_what_was_cut_off() {
+    // Black, except for a white middle that lines up with the JPEG blocks.
+    let px: Vec<u8> = (0..128 * 128)
+        .flat_map(|i| {
+            [if (32..96).contains(&(i % 128)) && (32..96).contains(&(i / 128)) {
+                255
+            } else {
+                0
+            }; 3]
+        })
+        .collect();
+    for quality in [80, 95] {
+        let mut src = Vec::new();
+        Encoder::new(&mut src, quality)
+            .encode(&px, 128, 128, ColorType::Rgb)
+            .unwrap();
+        for (w, h) in [(10, 10), (63, 40), (64, 64), (200, 130)] {
+            let out = btrimg::from_bytes(&src[..])
+                .crop(32, 32, 64, 64)
+                .resize(w, h, Fit::Fill)
+                .jpeg(quality);
+            let (_, _, px) = decode(&out.to_bytes().unwrap());
+            assert!(
+                px.iter().all(|&v| v > 250),
+                "q{quality} {w}x{h}: {:?}",
+                px.iter().min()
+            );
+        }
+    }
+}

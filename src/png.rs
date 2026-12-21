@@ -112,7 +112,9 @@ pub(crate) fn encode<S: RowSource, W: Write>(mut source: S, writer: W) -> Result
         PixelFormat::LumaA => ColorType::GrayscaleAlpha,
         PixelFormat::Rgb => ColorType::Rgb,
         PixelFormat::Rgba => ColorType::Rgba,
-        PixelFormat::YCbCr => unreachable!("PNG output asks the decoder for RGB"),
+        PixelFormat::YCbCr | PixelFormat::YCbCrRepeated => {
+            unreachable!("PNG output is converted to RGB first")
+        }
     });
     let encode_error = |e| match e {
         EncodingError::IoError(e) => Error::Io(e),

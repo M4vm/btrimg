@@ -10,6 +10,8 @@ pub(crate) enum PixelFormat {
     /// Full-range JPEG YCbCr. Resizing is linear, so JPEG to JPEG can stay in
     /// this space and skip two colour conversions.
     YCbCr,
+    /// The same, with every colour sample repeated over 2x2 pixels.
+    YCbCrRepeated,
 }
 
 impl PixelFormat {
@@ -17,7 +19,7 @@ impl PixelFormat {
         match self {
             PixelFormat::Luma => 1,
             PixelFormat::LumaA => 2,
-            PixelFormat::Rgb | PixelFormat::YCbCr => 3,
+            PixelFormat::Rgb | PixelFormat::YCbCr | PixelFormat::YCbCrRepeated => 3,
             PixelFormat::Rgba => 4,
         }
     }

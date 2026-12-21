@@ -1,14 +1,17 @@
 use std::cell::RefCell;
 use std::io::Write;
 
-use jpeg_encoder::{ChromaSubsamplingMethod, Encoder, EncodingError, ImageBuffer, JpegColorType};
+use jpeg_encoder::{
+    ChromaSubsamplingMethod, Encoder, EncodingError, ImageBuffer, JpegColorType, SamplingFactor,
+};
 use zune_core::bytestream::ZByteReaderTrait;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
-use zune_jpeg::{JpegDecoder, SampleRatios, ScanlineReadStatus};
+use zune_jpeg::{JpegDecoder, PlaneInfo, RawImcuRowStatus, SampleRatios, ScanlineReadStatus};
 
 use crate::limits::Budget;
 use crate::orient::Orientation;
+use crate::resize::{Scaler, Window};
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Error, Result};
 
@@ -20,6 +23,8 @@ pub(crate) struct JpegSource<T: ZByteReaderTrait> {
     decoder: JpegDecoder<T>,
     info: ImageInfo,
     orientation: Orientation,
+    /// Extra memory that reading by rows takes, as factors.
+    row_buffer: Option<[usize; 3]>,
     strip: Vec<u8>,
     strip_rows: usize,
     strip_pos: usize,
@@ -59,20 +64,27 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
         let components = usize::from(header.components);
         // Our strip plus the decoder's own few rows of samples.
         budget.claim(&[width + 16, components.max(3), STRIP_ROWS, 4])?;
-        if !header.sof.is_sequential_dct() || !is_interleaved(&mut decoder, components) {
-            // Every 16-bit coefficient is kept, in two buffers. Half-samples
-            // per pixel: luma 2, chroma less when subsampled.
-            let half_samples = match (components, header.sample_ratio) {
-                (3, SampleRatios::HV) => 3,
-                (3, SampleRatios::H | SampleRatios::V) => 4,
-                _ => components * 2,
-            };
-            budget.claim(&[
-                width.next_multiple_of(16),
-                height.next_multiple_of(16),
-                half_samples,
-                2,
-            ])?;
+        let progressive = !header.sof.is_sequential_dct();
+        // Half-samples per pixel: luma 2, chroma less when subsampled.
+        let half_samples = match (components, header.sample_ratio) {
+            (3, SampleRatios::HV) => 3,
+            (3, SampleRatios::H | SampleRatios::V) => 4,
+            _ => components * 2,
+        };
+        // One 16-bit coefficient per sample.
+        let coefficients = [
+            width.next_multiple_of(16),
+            height.next_multiple_of(16),
+            half_samples,
+        ];
+        let mut row_buffer = None;
+        if progressive {
+            // One copy, and a second only when read by rows.
+            budget.claim(&coefficients)?;
+            row_buffer = Some(coefficients);
+        } else if !is_interleaved(&mut decoder, components) {
+            budget.claim(&coefficients)?;
+            budget.claim(&coefficients)?;
         }
         let orientation = decoder
             .exif()
@@ -81,10 +93,19 @@ impl<T: ZByteReaderTrait> JpegSource<T> {
             decoder,
             info,
             orientation,
-            strip: vec![0; info.row_len() * STRIP_ROWS],
+            row_buffer,
+            strip: Vec::new(),
             strip_rows: 0,
             strip_pos: 0,
         })
+    }
+
+    /// Claims what `next_row` needs. Not required before `into_resized`.
+    pub(crate) fn into_rows(self, budget: &mut Budget) -> Result<Self> {
+        if let Some(factors) = self.row_buffer {
+            budget.claim(&factors)?;
+        }
+        Ok(self)
     }
 
     pub(crate) fn orientation(&self) -> Orientation {
@@ -130,6 +151,8 @@ impl<T: ZByteReaderTrait> RowSource for JpegSource<T> {
 
     fn next_row(&mut self) -> Result<&[u8]> {
         let len = self.info.row_len();
+        // Allocated late: `into_resized` never needs it.
+        self.strip.resize(len * STRIP_ROWS, 0);
         if self.strip_pos == self.strip_rows {
             let status = self
                 .decoder
@@ -147,6 +170,262 @@ impl<T: ZByteReaderTrait> RowSource for JpegSource<T> {
         let start = self.strip_pos * len;
         self.strip_pos += 1;
         Ok(&self.strip[start..start + len])
+    }
+}
+
+/// Resizes a JPEG straight from its colour planes.
+///
+/// Most photos store colour at half size. Resizing the planes as stored skips
+/// enlarging them first, and halves the samples to filter.
+pub(crate) struct PlanarResize<T: ZByteReaderTrait> {
+    decoder: JpegDecoder<T>,
+    info: ImageInfo,
+    planes: Vec<Plane>,
+    /// Colour is made at half size and each sample used for 2x2 pixels.
+    half_chroma: bool,
+    rows_written: usize,
+    out: Vec<u8>,
+}
+
+struct Plane {
+    scaler: Scaler,
+    width: usize,
+    /// Rows per decoded strip.
+    strip_rows: usize,
+    /// Decoded rows. Planes can want slightly different parts of the image, so
+    /// rows left over from one strip are kept in front of the next.
+    rows: Vec<u8>,
+    next: usize,
+    end: usize,
+    out: Vec<u8>,
+}
+
+impl Plane {
+    /// Moves unused rows to the front and returns the space after them.
+    fn make_room(&mut self) -> &mut [u8] {
+        self.rows
+            .copy_within(self.next * self.width..self.end * self.width, 0);
+        self.end -= self.next;
+        self.next = 0;
+        let start = self.end * self.width;
+        let needed = start + self.strip_rows * self.width;
+        if self.rows.len() < needed {
+            self.rows.resize(needed, 0);
+        }
+        &mut self.rows[start..needed]
+    }
+}
+
+impl<T: ZByteReaderTrait> JpegSource<T> {
+    /// Whether `into_resized` can handle this file.
+    pub(crate) fn is_planar(&mut self) -> bool {
+        let components = self.decoder.raw_output().num_components();
+        matches!(
+            (self.decoder.input_colorspace(), components),
+            (Some(ColorSpace::YCbCr), Some(3)) | (Some(ColorSpace::Luma), Some(1))
+        )
+    }
+
+    /// Crops and resizes. `windows` are in pixels of the whole image. Colour
+    /// images come out as YCbCr.
+    ///
+    /// With `half_chroma`, colour is computed at half size and repeated. An
+    /// encoder that halves it anyway gets the same samples back, for a quarter
+    /// of the work.
+    pub(crate) fn into_resized(
+        mut self,
+        windows: (Window, Window),
+        width: usize,
+        height: usize,
+        half_chroma: bool,
+        budget: &mut Budget,
+    ) -> Result<PlanarResize<T>> {
+        let raw = self.decoder.raw_output();
+        let count = raw.num_components().unwrap_or(0);
+        let layout = raw
+            .layout()
+            .ok_or_else(|| Error::Decode("missing plane layout".into()))?;
+        drop(raw);
+        let layout = &layout[..count];
+        let max = |f: fn(&PlaneInfo) -> usize| layout.iter().map(f).max().unwrap_or(1);
+        let h_max = max(|p| p.horizontal_sampling_factor);
+        let v_max = max(|p| p.vertical_sampling_factor);
+
+        let mut planes = Vec::with_capacity(count);
+        for (i, p) in layout.iter().enumerate() {
+            let halve = half_chroma && i > 0;
+            let (width, height, windows) = if halve {
+                // An odd side rounds up, so the last sample reaches past it.
+                let half = |n: usize, w: Window| {
+                    let m = n.div_ceil(2);
+                    (
+                        m,
+                        Window {
+                            len: w.len * (2 * m) as f64 / n as f64,
+                            ..w
+                        },
+                    )
+                };
+                let ((w, columns), (h, lines)) = (half(width, windows.0), half(height, windows.1));
+                (w, h, (columns, lines))
+            } else {
+                (width, height, windows)
+            };
+            let windows = (
+                scale_window(windows.0, p.horizontal_sampling_factor, h_max, p.width),
+                scale_window(windows.1, p.vertical_sampling_factor, v_max, p.height),
+            );
+            let strip_rows = p.vertical_sampling_factor * 8;
+            // One strip and about as much again in rows left over.
+            budget.claim(&[p.width, strip_rows, 2])?;
+            planes.push(Plane {
+                scaler: Scaler::new(p.width, 1, windows, width, height, budget)?,
+                width: p.width,
+                strip_rows,
+                rows: Vec::new(),
+                next: 0,
+                end: 0,
+                out: vec![0; width],
+            });
+        }
+        let format = match (count, half_chroma) {
+            (1, _) => PixelFormat::Luma,
+            (_, false) => PixelFormat::YCbCr,
+            (_, true) => PixelFormat::YCbCrRepeated,
+        };
+        let info = ImageInfo {
+            width,
+            height,
+            format,
+        };
+        Ok(PlanarResize {
+            decoder: self.decoder,
+            info,
+            planes,
+            half_chroma,
+            rows_written: 0,
+            out: vec![0; info.row_len()],
+        })
+    }
+}
+
+/// Converts a window from image pixels to the samples of a plane that stores
+/// `factor` samples for every `max` pixels.
+fn scale_window(window: Window, factor: usize, max: usize, len: usize) -> Window {
+    let ratio = factor as f64 / max as f64;
+    Window {
+        start: window.start * ratio,
+        len: window.len * ratio,
+        from: window.from * factor / max,
+        to: (window.to * factor).div_ceil(max).min(len),
+    }
+}
+
+impl<T: ZByteReaderTrait> PlanarResize<T> {
+    fn read_strip(&mut self) -> Result<()> {
+        let strides: Vec<usize> = self.planes.iter().map(|p| p.width).collect();
+        let mut targets: Vec<&mut [u8]> = self.planes.iter_mut().map(Plane::make_room).collect();
+        let status = self
+            .decoder
+            .raw_output()
+            .decode_next_imcu_row(&mut targets, &strides);
+        match status.map_err(decode_error)? {
+            RawImcuRowStatus::RowReady { rows_written } => {
+                for (plane, rows) in self.planes.iter_mut().zip(rows_written) {
+                    plane.end += rows;
+                }
+                Ok(())
+            }
+            _ => Err(Error::Decode("unexpected end of image data".into())),
+        }
+    }
+}
+
+impl<T: ZByteReaderTrait> RowSource for PlanarResize<T> {
+    fn info(&self) -> ImageInfo {
+        self.info
+    }
+
+    fn next_row(&mut self) -> Result<&[u8]> {
+        // Half-size colour rows are used twice.
+        let repeat = self.half_chroma && self.rows_written % 2 == 1;
+        let fresh = if repeat { 1 } else { self.planes.len() };
+        for i in 0..fresh {
+            while self.planes[i].scaler.needs_row() {
+                if self.planes[i].next == self.planes[i].end {
+                    self.read_strip()?;
+                    continue;
+                }
+                let plane = &mut self.planes[i];
+                plane
+                    .scaler
+                    .push(&plane.rows[plane.next * plane.width..][..plane.width]);
+                plane.next += 1;
+            }
+            let plane = &mut self.planes[i];
+            plane.scaler.pull(&mut plane.out);
+        }
+        self.rows_written += 1;
+        match &self.planes[..] {
+            [y, cb, cr] if self.half_chroma => {
+                let samples = y.out.chunks(2).zip(&cb.out).zip(&cr.out);
+                for (p, ((y, cb), cr)) in self.out.chunks_mut(6).zip(samples) {
+                    for (p, y) in p.chunks_exact_mut(3).zip(y) {
+                        p.copy_from_slice(&[*y, *cb, *cr]);
+                    }
+                }
+            }
+            [y, cb, cr] => {
+                let samples = y.out.iter().zip(&cb.out).zip(&cr.out);
+                for (p, ((y, cb), cr)) in self.out.chunks_exact_mut(3).zip(samples) {
+                    p.copy_from_slice(&[*y, *cb, *cr]);
+                }
+            }
+            planes => self.out.copy_from_slice(&planes[0].out),
+        }
+        Ok(&self.out)
+    }
+}
+
+/// Converts full-range JPEG YCbCr to RGB.
+pub(crate) struct ToRgb<S> {
+    source: S,
+    row: Vec<u8>,
+}
+
+impl<S: RowSource> ToRgb<S> {
+    pub(crate) fn new(source: S) -> Self {
+        Self {
+            source,
+            row: Vec::new(),
+        }
+    }
+}
+
+impl<S: RowSource> RowSource for ToRgb<S> {
+    fn info(&self) -> ImageInfo {
+        ImageInfo {
+            format: PixelFormat::Rgb,
+            ..self.source.info()
+        }
+    }
+
+    fn next_row(&mut self) -> Result<&[u8]> {
+        self.row.clear();
+        self.row.extend_from_slice(self.source.next_row()?);
+        for p in self.row.chunks_exact_mut(3) {
+            // The JFIF formulas, scaled by 2^16.
+            let (y, cb, cr) = (
+                (i32::from(p[0]) << 16) + (1 << 15),
+                i32::from(p[1]) - 128,
+                i32::from(p[2]) - 128,
+            );
+            let rgb = [y + 91881 * cr, y - 22554 * cb - 46802 * cr, y + 116130 * cb];
+            for (out, v) in p.iter_mut().zip(rgb) {
+                *out = (v >> 16).clamp(0, 255) as u8;
+            }
+        }
+        Ok(&self.row)
     }
 }
 
@@ -202,7 +481,7 @@ impl<S: RowSource> ImageBuffer for &PullBuffer<S> {
         let [a, b, c, _] = buffers;
         match self.format {
             PixelFormat::Luma => a.extend_from_slice(&state.row),
-            PixelFormat::YCbCr => {
+            PixelFormat::YCbCr | PixelFormat::YCbCrRepeated => {
                 let n = usize::from(self.width);
                 split_channels(&state.row, [grow(a, n), grow(b, n), grow(c, n)]);
             }
@@ -247,6 +526,11 @@ fn split_channels(row: &[u8], planes: [&mut [u8]; 3]) {
     split(row, planes);
 }
 
+/// Whether JPEG output of this quality stores colour at half size.
+pub(crate) fn halves_chroma(quality: u8) -> bool {
+    quality < 90
+}
+
 /// `source` must not have alpha.
 pub(crate) fn encode<S: RowSource, W: Write>(source: S, quality: u8, writer: W) -> Result<()> {
     let info = source.info();
@@ -267,8 +551,17 @@ pub(crate) fn encode<S: RowSource, W: Write>(source: S, quality: u8, writer: W) 
         }),
     };
     let mut encoder = Encoder::new(writer, quality);
-    // The default drops chroma samples, which causes colour aliasing.
-    encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+    encoder.set_sampling_factor(if halves_chroma(quality) {
+        SamplingFactor::F_2_2
+    } else {
+        SamplingFactor::F_1_1
+    });
+    // Keeping every other colour sample causes aliasing, unless they come in
+    // equal pairs. Then it is the same as averaging, only faster.
+    encoder.set_chroma_subsampling_method(match info.format {
+        PixelFormat::YCbCrRepeated => ChromaSubsamplingMethod::Nearest,
+        _ => ChromaSubsamplingMethod::Average,
+    });
     let result = encoder.encode_image(&buffer);
     if let Some(e) = buffer.state.into_inner().error {
         return Err(e);
