@@ -1,7 +1,7 @@
 //! The last bytes choose the operations; the rest is the image file.
 #![no_main]
 
-use btrimg::Fit;
+use btrimg::{Fit, Output};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -27,7 +27,13 @@ fuzz_target!(|data: &[u8]| {
     p = p.auto_orient(flags & 16 == 0).fast_shrink(flags & 32 == 0);
     p = p.enlarge(quality & 128 == 0);
     let info = p.info();
-    if p.to_bytes().is_ok() {
+    let outputs = [
+        Output::new(),
+        Output::new().resize(h.into(), x.into(), Fit::Cover).png(),
+        Output::new().resize(20, w.into(), Fit::Fill).jpeg(95),
+    ];
+    let count = if y & 128 == 0 { 1 } else { 3 };
+    if p.to_bytes_many(outputs[..count].iter().copied()).is_ok() {
         info.expect("a file that decodes has a readable header");
     }
 });

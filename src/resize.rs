@@ -199,6 +199,19 @@ impl Scaler {
         start..(start + self.vertical.stride).min(self.src_end)
     }
 
+    /// Takes the next source row, whether or not it is needed, and adds the
+    /// output rows it completes to `out`.
+    pub(crate) fn feed(&mut self, row: &[u8], out: &mut Queue) {
+        let height = self.vertical.starts.len();
+        if self.rows_written == height {
+            return;
+        }
+        self.push(row);
+        while self.rows_written < height && !self.needs_row() {
+            self.pull(out.add());
+        }
+    }
+
     /// Whether the next output row needs another source row first.
     pub(crate) fn needs_row(&self) -> bool {
         self.rows_read < self.reach().end
@@ -227,6 +240,55 @@ impl Scaler {
             out,
         );
         self.rows_written += 1;
+    }
+}
+
+/// Finished rows that wait to be collected.
+pub(crate) struct Queue {
+    data: Vec<u8>,
+    row_len: usize,
+    /// Where the next row to collect starts.
+    next: usize,
+}
+
+impl Queue {
+    pub(crate) fn new(row_len: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            row_len,
+            next: 0,
+        }
+    }
+
+    /// Gets ready to hold this many rows at once.
+    pub(crate) fn reserve(&mut self, rows: usize, budget: &mut Budget) -> Result<()> {
+        budget.claim(&[rows, self.row_len])?;
+        self.data.reserve_exact(rows * self.row_len);
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.next == self.data.len()
+    }
+
+    /// Adds a row for the caller to fill.
+    pub(crate) fn add(&mut self) -> &mut [u8] {
+        // Some rows can always be waiting, so do not rely on it running empty.
+        // Moving no more than was collected keeps this cheap.
+        if self.next > 0 && self.next * 2 >= self.data.len() {
+            self.data.drain(..self.next);
+            self.next = 0;
+        }
+        let start = self.data.len();
+        self.data.resize(start + self.row_len, 0);
+        &mut self.data[start..]
+    }
+
+    /// The oldest row. There has to be one.
+    pub(crate) fn take(&mut self) -> &[u8] {
+        let start = self.next;
+        self.next += self.row_len;
+        &self.data[start..self.next]
     }
 }
 
@@ -785,6 +847,19 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_queue_that_never_runs_empty_stays_small() {
+        let mut queue = Queue::new(3);
+        queue.add().fill(0);
+        queue.add().fill(1);
+        for i in 0..200 {
+            assert_eq!(queue.take(), [i; 3]);
+            queue.add().fill(i + 2);
+            assert!(!queue.is_empty());
+            assert!(queue.data.len() <= 6 * 3);
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use btrimg::{Error, Fit, Format};
+use btrimg::{Error, Fit, Format, Output};
 use jpeg_encoder::Encoder as JpegEncoder;
 use png::{BitDepth, ColorType, Transformations};
 use zune_core::bytestream::ZCursor;
@@ -504,4 +504,122 @@ fn small_images_are_only_enlarged_when_allowed() {
         .enlarge(false);
     let small = read_jpeg(&small.to_bytes().unwrap());
     assert_eq!(size(&small), (12, 8));
+}
+
+#[test]
+fn several_sizes_are_the_same_as_one_at_a_time() {
+    let big = |c: usize| noise(300 * 200 * c);
+    let mut photos = vec![
+        jpeg_with(|_| {}),
+        jpeg_with(|e| e.set_progressive(true)),
+        oriented_quarters(6, false),
+        oriented_quarters(3, true),
+    ];
+    for color in [
+        ColorType::Rgb,
+        ColorType::Rgba,
+        ColorType::Grayscale,
+        ColorType::GrayscaleAlpha,
+    ] {
+        photos.push(write_png(
+            300,
+            200,
+            color,
+            BitDepth::Eight,
+            &big(color.samples()),
+        ));
+    }
+    let outputs = [
+        Output::new().resize(20, 20, Fit::Cover),
+        Output::new().resize(90, 90, Fit::Inside).png(),
+        Output::new().resize(90, 40, Fit::Fill).jpeg(95),
+        Output::new().resize(150, 170, Fit::Inside).jpeg(70),
+        Output::new().resize(33, 41, Fit::Cover).png(),
+    ];
+    for (i, photo) in photos.iter().enumerate() {
+        for crop in [false, true] {
+            let start = || {
+                let p = btrimg::from_bytes(&photo[..]).fast_shrink(false);
+                let p = p.background([9, 200, 30]);
+                if crop {
+                    p.crop(7, 5, 50, 51)
+                } else {
+                    p
+                }
+            };
+            let many = start().to_bytes_many(outputs).unwrap();
+            for (j, (got, output)) in many.iter().zip(&outputs).enumerate() {
+                let one = start().to_bytes_many([*output]).unwrap();
+                assert!(*got == one[0], "photo {i}, crop {crop}, output {j}");
+            }
+        }
+    }
+}
+
+#[test]
+fn outputs_start_with_the_settings_of_the_pipeline() {
+    let data = noise(60 * 40 * 3);
+    let png = write_png(60, 40, ColorType::Rgb, BitDepth::Eight, &data);
+    let images = btrimg::from_bytes(&png[..])
+        .resize(30, 30, Fit::Inside)
+        .jpeg(50)
+        .to_bytes_many([
+            Output::new(),
+            Output::new().png(),
+            Output::new().resize(60, 40, Fit::Fill).png(),
+        ])
+        .unwrap();
+    let first = read_jpeg(&images[0]);
+    assert_eq!((first.width, first.height), (30, 20));
+    let second = read_png(&images[1]);
+    assert_eq!((second.width, second.height), (30, 20));
+    // Not resized at all.
+    assert!(read_png(&images[2]).data == data);
+
+    let none = btrimg::from_bytes(&png[..]).to_bytes_many([]).unwrap();
+    assert!(none.is_empty());
+    let bad = btrimg::from_bytes(&png[..]).to_bytes_many([Output::new(), Output::new().jpeg(0)]);
+    assert!(matches!(bad, Err(Error::InvalidArgument(_))));
+
+    // Waiting images count towards the limit, the largest does not.
+    let limited = |outputs: &[Output]| {
+        btrimg::from_bytes(&png[..])
+            .max_memory(3 << 20)
+            .to_bytes_many(outputs.iter().copied())
+    };
+    let large = Output::new().resize(1500, 1000, Fit::Fill);
+    assert!(limited(&[large, Output::new()]).is_ok());
+    assert!(matches!(
+        limited(&[large, large]),
+        Err(Error::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn several_files_appear_together_or_not_at_all() {
+    let dir = std::env::temp_dir().join(format!("btrimg-many-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = write_png(60, 40, ColorType::Rgb, BitDepth::Eight, &noise(60 * 40 * 3));
+    let small = Output::new().resize(10, 10, Fit::Fill);
+    let save = |data: &[u8], names: [&str; 2]| {
+        let paths = names.map(|n| (dir.join(n), small));
+        btrimg::from_bytes(data).save_many(paths)
+    };
+    let count = || std::fs::read_dir(&dir).unwrap().count();
+    assert!(save(&png[..png.len() / 2], ["a.jpg", "b.png"]).is_err());
+    assert!(save(&png, ["a.jpg", "missing/b.png"]).is_err());
+    assert!(save(&png, ["a.jpg", "b.webp"]).is_err());
+    assert!(save(&png, ["a.jpg", "a.jpg"]).is_err());
+    assert_eq!(count(), 0);
+    save(&png, ["a.jpg", "b.png"]).unwrap();
+    assert_eq!(count(), 2);
+    assert_eq!(
+        read_jpeg(&std::fs::read(dir.join("a.jpg")).unwrap()).width,
+        10
+    );
+    assert_eq!(
+        read_png(&std::fs::read(dir.join("b.png")).unwrap()).width,
+        10
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

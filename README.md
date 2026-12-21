@@ -18,12 +18,24 @@ btrimg::open("in.jpg")
 cargo add btrimg --git https://github.com/M4vm/btrimg
 ```
 
+Several sizes from one decode:
+
+```rust
+use btrimg::{Fit, Output};
+
+btrimg::open("in.jpg").save_many([
+    ("large.jpg", Output::new().resize(1600, 1600, Fit::Inside)),
+    ("thumb.jpg", Output::new().resize(200, 200, Fit::Cover)),
+])?;
+```
+
 **Status: early.** Not yet on crates.io, and the API may still change. Needs Rust 1.88 or newer.
 
 ## Features
 
 - Reads and writes JPEG and PNG
 - Lanczos3 resize that fits inside a box, covers it, or stretches to it
+- Makes several sizes from one decode, each with its own format and quality
 - Crop
 - Can leave small images at their size instead of enlarging them
 - Reads the size, format and orientation of a file without decoding it
@@ -72,6 +84,7 @@ are for 24 MP:
 | The same, resized to over about 30% of the width | 76 MB (150 MB if colour is stored at full size) |
 | The same, not resized | 140 MB (double if colour is stored at full size) |
 | Interlaced PNG | 70 MB |
+| Several sizes at once | all but the largest output |
 | Photo stored rotated, when resized | the size of the output |
 | Photo stored rotated, at full size | 70 MB |
 
