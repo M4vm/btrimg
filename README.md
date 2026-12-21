@@ -15,10 +15,10 @@ btrimg::open("in.jpg")
 ```
 
 ```sh
-cargo add btrimg
+cargo add btrimg --git https://github.com/M4vm/btrimg
 ```
 
-**Status: early.** The API may still change before 1.0. Needs Rust 1.88 or newer.
+**Status: early.** Not yet on crates.io, and the API may still change. Needs Rust 1.88 or newer.
 
 ## Features
 
