@@ -276,6 +276,11 @@ fn output_format_follows_call_then_extension_then_input() {
     assert!(is_png(btrimg::from_bytes(&src[..]), "a.png"));
     assert!(is_png(btrimg::from_bytes(&src[..]), "noextension"));
     assert!(!is_png(btrimg::from_bytes(&src[..]).jpeg(50), "b.png"));
+    // Never one format under the name of another, unless asked for.
+    let unknown = btrimg::from_bytes(&src[..]).save(dir.join("c.webp"));
+    assert!(matches!(unknown, Err(Error::InvalidArgument(_))));
+    assert!(!dir.join("c.webp").exists());
+    assert!(is_png(btrimg::from_bytes(&src[..]).png(), "c.webp"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

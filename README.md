@@ -14,7 +14,11 @@ btrimg::open("in.jpg")
     .save("out.jpg")?;
 ```
 
-**Status: early.** Not yet published, and the API may still change.
+```sh
+cargo add btrimg
+```
+
+**Status: early.** The API may still change before 1.0. Needs Rust 1.88 or newer.
 
 ## Features
 

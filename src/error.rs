@@ -1,13 +1,17 @@
 use std::fmt;
 
+/// The result of running a [`Pipeline`](crate::Pipeline).
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Why a [`Pipeline`](crate::Pipeline) failed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// Reading the input or writing the output failed.
     Io(std::io::Error),
     /// The input is damaged, truncated or in an unsupported format.
     Decode(String),
+    /// The output format cannot hold the result.
     Encode(String),
     /// A requested size, crop or quality is out of range.
     InvalidArgument(String),
