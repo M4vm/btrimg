@@ -132,7 +132,7 @@ pub(crate) fn encode<S: RowSource, W: Write>(
         PixelFormat::LumaA => ColorType::GrayscaleAlpha,
         PixelFormat::Rgb => ColorType::Rgb,
         PixelFormat::Rgba => ColorType::Rgba,
-        PixelFormat::YCbCr | PixelFormat::YCbCrRepeated => {
+        PixelFormat::YCbCr | PixelFormat::YCbCrRepeated | PixelFormat::Cmyk => {
             unreachable!("PNG output is converted to RGB first")
         }
     };

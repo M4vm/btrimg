@@ -25,7 +25,7 @@ fuzz_target!(|data: &[u8]| {
         _ => p,
     };
     p = p.auto_orient(flags & 16 == 0).fast_shrink(flags & 32 == 0);
-    p = p.enlarge(quality & 128 == 0);
+    p = p.enlarge(quality & 128 == 0).to_srgb(y & 64 != 0);
     let info = p.info();
     let outputs = [
         Output::new(),

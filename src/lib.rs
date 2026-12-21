@@ -15,7 +15,8 @@
 //!
 //! It reads and writes JPEG and PNG, and can crop, resize with a Lanczos3
 //! filter, and turn photos upright from their EXIF orientation. Colour profiles
-//! are copied to the output, so wide-gamut photos keep their look.
+//! are copied to the output, so wide-gamut photos keep their look, or used to
+//! convert to sRGB (see [`Pipeline::to_srgb`]).
 //!
 //! # On a server
 //!
@@ -58,10 +59,8 @@
 //!
 //! # Not supported yet
 //!
-//! Colours are never converted, and metadata other than the colour profile is
-//! dropped. So are profiles that do not match the output, such as CMYK ones. PNG
-//! output is always 8 bits per channel without a palette. Only the first frame of
-//! an animated PNG is used.
+//! Metadata other than the colour profile is dropped. PNG output is always 8 bits
+//! per channel without a palette. Only the first frame of an animated PNG is used.
 
 #![warn(missing_docs)]
 
@@ -80,6 +79,7 @@ mod reader;
 mod resize;
 mod row;
 mod split;
+mod srgb;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -100,6 +100,7 @@ use reader::SeekBuffer;
 use resize::{Resize, Window};
 use row::{ImageInfo, PixelFormat, RowSource};
 use split::Want;
+use srgb::{Conversion, ToSrgb};
 
 /// How [`Pipeline::resize`] treats the requested box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +214,7 @@ pub struct Pipeline {
     input: Input,
     auto_orient: bool,
     fast_shrink: bool,
+    srgb: bool,
     crop: Option<(u32, u32, u32, u32)>,
     resize: Option<(u32, u32, Fit)>,
     enlarge: bool,
@@ -245,6 +247,7 @@ impl Pipeline {
             input,
             auto_orient: true,
             fast_shrink: true,
+            srgb: false,
             crop: None,
             resize: None,
             enlarge: true,
@@ -301,9 +304,25 @@ impl Pipeline {
         self
     }
 
+    /// Whether to convert the colours to sRGB, the colour space of the web, and
+    /// leave out the colour profile. Off by default, which keeps the colours and
+    /// the profile as they are.
+    ///
+    /// The result looks right everywhere, also in programs that ignore profiles,
+    /// and is smaller. Colours too vivid for sRGB lose some of that. Turn this on
+    /// for CMYK photos: without it they are converted by a simple formula that
+    /// ignores the profile, and the colours can be well off.
+    ///
+    /// Images without a profile are taken to be sRGB. One with a broken profile
+    /// is treated as if this were off.
+    pub fn to_srgb(mut self, on: bool) -> Self {
+        self.srgb = on;
+        self
+    }
+
     /// The colour put behind transparent images when writing JPEG, as red,
     /// green, blue. The default is white. It is in the image's own colour space,
-    /// if it has a colour profile.
+    /// if it has a colour profile, or in sRGB with [`to_srgb`](Self::to_srgb).
     pub fn background(mut self, rgb: [u8; 3]) -> Self {
         self.background = rgb;
         self
@@ -556,12 +575,27 @@ impl Pipeline {
             .map(|o| o.format.or(self.format).unwrap_or(from))
             .collect();
         let quality = |i: usize| outputs[i].quality.unwrap_or(self.quality);
+        // What is left to do after resizing, if the colours are converted.
+        let mut conversion = None;
         let (sources, first, orientation, profile) = match from {
             Format::Jpeg => {
-                let keep_ycbcr = formats.iter().all(|&f| f == Format::Jpeg);
+                // Colours that stay as they are can skip a trip through RGB.
+                let keep_ycbcr = !self.srgb && formats.iter().all(|&f| f == Format::Jpeg);
                 let mut jpeg = JpegSource::new(input, keep_ycbcr, &mut budget)?;
                 let orientation = self.wanted_orientation(jpeg.orientation());
                 let profile = jpeg.profile();
+                let mut from_cmyk = None;
+                if let (true, Some(profile)) = (self.srgb, &profile) {
+                    if jpeg.is_cmyk() {
+                        from_cmyk = Conversion::new(profile, PixelFormat::Cmyk, &mut budget)?;
+                    } else {
+                        let format = jpeg.info().format;
+                        conversion = Conversion::new(profile, format, &mut budget)?;
+                    }
+                }
+                let to_rgb = |i: usize| {
+                    formats[i] == Format::Png || matches!(conversion, Some(Conversion::Rgb { .. }))
+                };
                 let (rect, plans) = self.plan(jpeg.info(), orientation, outputs)?;
                 let first = largest(&plans, rect);
                 let resizes = plans.len() > 1 || plans[0].is_some();
@@ -577,7 +611,7 @@ impl Pipeline {
                                 width: plan.width,
                                 height: plan.height,
                                 // Turning could split the repeated colour samples.
-                                half_chroma: formats[i] == Format::Jpeg
+                                half_chroma: !to_rgb(i)
                                     && jpeg::halves_chroma(quality(i))
                                     && orientation == Orientation::default(),
                             }
@@ -585,9 +619,9 @@ impl Pipeline {
                         .collect();
                     jpeg.into_resized(&targets, first, self.fast_shrink, &mut budget)?
                         .into_iter()
-                        .zip(&formats)
-                        .map(|(resized, &to)| {
-                            if to == Format::Png && resized.info().format == PixelFormat::YCbCr {
+                        .enumerate()
+                        .map(|(i, resized)| {
+                            if to_rgb(i) && resized.info().format == PixelFormat::YCbCr {
                                 Box::new(ToRgb::new(resized)) as Box<dyn RowSource>
                             } else {
                                 Box::new(resized)
@@ -595,7 +629,14 @@ impl Pipeline {
                         })
                         .collect()
                 } else {
-                    let rows = jpeg.into_rows(&mut budget)?;
+                    // Mixing ink and light do not work the same, so this one
+                    // comes before the resize.
+                    let rows: Box<dyn RowSource> = if let Some(from_cmyk) = from_cmyk {
+                        jpeg.keep_cmyk();
+                        Box::new(ToSrgb::new(jpeg.into_rows(&mut budget)?, from_cmyk))
+                    } else {
+                        Box::new(jpeg.into_rows(&mut budget)?)
+                    };
                     self.crop_and_resize(rows, rect, plans, &formats, first, &mut budget)?
                 };
                 (sources, first, orientation, profile)
@@ -604,6 +645,9 @@ impl Pipeline {
                 let mut png = PngSource::new(input, &mut budget)?;
                 let orientation = self.wanted_orientation(png.orientation());
                 let profile = png.take_profile();
+                if let (true, Some(profile)) = (self.srgb, &profile) {
+                    conversion = Conversion::new(profile, png.info().format, &mut budget)?;
+                }
                 let (rect, plans) = self.plan(png.info(), orientation, outputs)?;
                 let first = largest(&plans, rect);
                 let sources =
@@ -613,11 +657,19 @@ impl Pipeline {
         };
         let mut jobs = Vec::with_capacity(sources.len());
         for (i, (mut source, format)) in sources.into_iter().zip(formats).enumerate() {
+            match &conversion {
+                None | Some(Conversion::None) => {}
+                Some(conversion) => source = Box::new(ToSrgb::new(source, conversion.clone())),
+            }
+            if format == Format::Jpeg && source.info().format.has_alpha() {
+                source = Box::new(Flatten::new(source, self.background));
+            }
             if orientation != Orientation::default() {
                 source = Box::new(Orient::new(source, orientation, &mut budget)?);
             }
             debug_assert!(format == Format::Jpeg || source.info().format != PixelFormat::YCbCr);
-            let fits = |p: &&Vec<u8>| profile::fits(p, source.info().format);
+            let fits =
+                |p: &&Vec<u8>| conversion.is_none() && profile::fits(p, source.info().format);
             let profile = profile.as_ref().filter(fits).cloned();
             // The input, ours and the encoder's copy.
             budget.claim(&[profile.as_ref().map_or(0, Vec::len), 3])?;
@@ -690,7 +742,8 @@ impl Pipeline {
         if (rect.width, rect.height) != (info.width, info.height) {
             source = Box::new(Crop::new(source, rect));
         }
-        let background = |to| (to == Format::Jpeg).then_some(self.background);
+        // A background in sRGB has to wait until the image is too.
+        let background = |to| (to == Format::Jpeg && !self.srgb).then_some(self.background);
         if plans.len() > 1 {
             let wants: Vec<Want> = plans
                 .into_iter()
