@@ -25,6 +25,8 @@ cargo add btrimg --git https://github.com/M4vm/btrimg
 - Reads and writes JPEG and PNG
 - Lanczos3 resize that fits inside a box, covers it, or stretches to it
 - Crop
+- Can leave small images at their size instead of enlarging them
+- Reads the size, format and orientation of a file without decoding it
 - Turns photos upright from their EXIF orientation
 - Handles transparency correctly, with a background colour for JPEG output
 - Keeps colour profiles, so wide-gamut photos (such as Display P3 from recent

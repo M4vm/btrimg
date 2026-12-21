@@ -40,24 +40,48 @@ fn decode_error(e: impl std::fmt::Debug) -> Error {
     Error::Decode(format!("{e:?}"))
 }
 
+/// Reads up to the image data.
+fn read_headers<T: BufRead + Seek>(reader: T) -> Result<JpegDecoder<T>> {
+    // Size is checked by the caller, against our own limits.
+    let options = DecoderOptions::default()
+        .set_max_width(65535)
+        .set_max_height(65535);
+    let mut decoder = JpegDecoder::new_with_options(reader, options);
+    decoder.decode_headers().map_err(decode_error)?;
+    Ok(decoder)
+}
+
+fn exif_orientation<T: BufRead + Seek>(decoder: &JpegDecoder<T>) -> Orientation {
+    let exif = decoder.exif();
+    exif.map_or(Orientation::default(), |e| Orientation::from_exif(e))
+}
+
+/// The stored size and the orientation.
+pub(crate) fn read_info(reader: impl BufRead + Seek) -> Result<(usize, usize, Orientation)> {
+    let decoder = read_headers(reader)?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| Error::Decode("missing header".into()))?;
+    if width == 0 || height == 0 {
+        return Err(Error::Decode("image has a zero dimension".into()));
+    }
+    Ok((width, height, exif_orientation(&decoder)))
+}
+
 impl<T: BufRead + Seek> JpegSource<T> {
     /// Colour images come out as YCbCr when `keep_ycbcr` is set and the file
     /// allows it, otherwise as RGB.
     pub(crate) fn new(mut reader: T, keep_ycbcr: bool, budget: &mut Budget) -> Result<Self> {
         let own = Header::read(&mut reader)?;
         reader.seek(SeekFrom::Start(0))?;
-        // Size is checked below, against our own limits.
-        let options = DecoderOptions::default()
-            .set_max_width(65535)
-            .set_max_height(65535);
-        let mut decoder = JpegDecoder::new_with_options(reader, options);
-        decoder.decode_headers().map_err(decode_error)?;
+        let mut decoder = read_headers(reader)?;
         let (format, out) = match decoder.input_colorspace() {
             Some(ColorSpace::Luma) => (PixelFormat::Luma, ColorSpace::Luma),
             Some(ColorSpace::YCbCr) if keep_ycbcr => (PixelFormat::YCbCr, ColorSpace::YCbCr),
             _ => (PixelFormat::Rgb, ColorSpace::RGB),
         };
-        decoder.set_options(options.jpeg_set_out_colorspace(out));
+        let options = decoder.options().jpeg_set_out_colorspace(out);
+        decoder.set_options(options);
         let header = decoder
             .info()
             .ok_or_else(|| Error::Decode("missing header".into()))?;
@@ -92,9 +116,7 @@ impl<T: BufRead + Seek> JpegSource<T> {
         } else {
             (2, 2)
         };
-        let orientation = decoder
-            .exif()
-            .map_or(Orientation::default(), |e| Orientation::from_exif(e));
+        let orientation = exif_orientation(&decoder);
         Ok(Self {
             decoder,
             header: own

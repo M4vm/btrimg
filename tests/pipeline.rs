@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use btrimg::{Error, Fit};
+use btrimg::{Error, Fit, Format};
 use jpeg_encoder::Encoder as JpegEncoder;
 use png::{BitDepth, ColorType, Transformations};
 use zune_core::bytestream::ZCursor;
@@ -405,4 +405,103 @@ fn bad_requests_and_files_are_errors() {
         }
     }
     assert!(failed > src.len() / 2);
+}
+
+#[test]
+fn info_matches_the_upright_picture() {
+    // The upright picture is the same for all of them.
+    let upright = read_png(
+        &btrimg::from_bytes(oriented_quarters(1, true))
+            .png()
+            .to_bytes()
+            .unwrap(),
+    );
+    let size = (upright.width as u32, upright.height as u32);
+    assert_ne!(size.0, size.1);
+    for o in 1..=8 {
+        for png in [false, true] {
+            let format = if png { Format::Png } else { Format::Jpeg };
+            let image = btrimg::from_bytes(oriented_quarters(o, png));
+            let info = image.info().unwrap();
+            assert_eq!((info.width, info.height), size);
+            assert_eq!((info.format, info.orientation), (format, o));
+            assert!(!info.has_alpha);
+            let stored = image.auto_orient(false).info().unwrap();
+            let want = if o >= 5 { (size.1, size.0) } else { size };
+            assert_eq!((stored.width, stored.height), want);
+        }
+    }
+}
+
+#[test]
+fn info_works_for_files_and_beyond_the_limits() {
+    let path = std::env::temp_dir().join(format!("btrimg-info-{}.dat", std::process::id()));
+    let png = write_png(
+        30,
+        20,
+        ColorType::Rgba,
+        BitDepth::Sixteen,
+        &noise(30 * 20 * 8),
+    );
+    std::fs::write(&path, &png).unwrap();
+    let info = btrimg::open(&path).max_pixels(1).max_memory(1).info();
+    std::fs::remove_file(&path).unwrap();
+    let info = info.unwrap();
+    assert_eq!((info.width, info.height, info.has_alpha), (30, 20, true));
+
+    // Only the size is changed, which leaves the checksum to repair.
+    let with_size = |w: u32, h: u32| {
+        let mut huge = png.clone();
+        huge[16..20].copy_from_slice(&w.to_be_bytes());
+        huge[20..24].copy_from_slice(&h.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&huge[12..29]);
+        huge[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+        btrimg::from_bytes(huge).info()
+    };
+    #[cfg(target_pointer_width = "64")]
+    for (w, h) in [(65_000, 65_000), (1_000_000, 1_000_000)] {
+        let info = with_size(w, h).unwrap();
+        assert_eq!((info.width, info.height), (w, h));
+    }
+    let absurd = with_size(0x7FFF_FFFF, 0x7FFF_FFFF);
+    assert!(matches!(absurd, Err(Error::LimitExceeded(_))));
+
+    for bad in [&b""[..], b"GIF89a......", &png[..20], &[0xFF, 0xD8, 0xFF]] {
+        assert!(matches!(
+            btrimg::from_bytes(bad).info(),
+            Err(Error::Decode(_))
+        ));
+    }
+}
+
+#[test]
+fn small_images_are_only_enlarged_when_allowed() {
+    let data = noise(31 * 20 * 3);
+    let src = write_png(31, 20, ColorType::Rgb, BitDepth::Eight, &data);
+    let run = |fit, enlarge| {
+        let p = btrimg::from_bytes(&src[..])
+            .resize(80, 80, fit)
+            .enlarge(enlarge);
+        read_png(&p.to_bytes().unwrap())
+    };
+    let size = |i: &Image| (i.width, i.height);
+    assert_eq!(size(&run(Fit::Inside, true)), (80, 52));
+    assert_eq!(run(Fit::Inside, false).data, data);
+    // Trimmed to a square, with every pixel exact.
+    let square = run(Fit::Cover, false);
+    assert_eq!(size(&square), (20, 20));
+    for y in 0..20 {
+        for x in 0..20 {
+            assert_eq!(square.at(x, y), &data[(y * 31 + x + 5) * 3..][..3]);
+        }
+    }
+    // The box is compared with what is left after the crop, once upright.
+    let photo = btrimg::from_bytes(oriented_quarters(6, false));
+    let small = photo
+        .crop(0, 0, 12, 8)
+        .resize(100, 100, Fit::Inside)
+        .enlarge(false);
+    let small = read_jpeg(&small.to_bytes().unwrap());
+    assert_eq!(size(&small), (12, 8));
 }

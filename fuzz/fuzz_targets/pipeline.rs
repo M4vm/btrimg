@@ -21,9 +21,13 @@ fuzz_target!(|data: &[u8]| {
     }
     p = match flags >> 2 & 3 {
         0 => p.png(),
-        1 => p.jpeg(quality),
+        1 => p.jpeg(quality & 127),
         _ => p,
     };
     p = p.auto_orient(flags & 16 == 0).fast_shrink(flags & 32 == 0);
-    let _ = p.to_bytes();
+    p = p.enlarge(quality & 128 == 0);
+    let info = p.info();
+    if p.to_bytes().is_ok() {
+        info.expect("a file that decodes has a readable header");
+    }
 });

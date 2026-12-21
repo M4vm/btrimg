@@ -117,10 +117,32 @@ enum Input {
     Bytes(Vec<u8>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format {
+/// An image file format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Format {
+    /// JPEG, baseline or progressive.
     Jpeg,
+    /// PNG.
     Png,
+}
+
+/// What the header of an image says. See [`Pipeline::info`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Info {
+    /// The format, from the content and not the file name.
+    pub format: Format,
+    /// Width in pixels, once upright. As stored if
+    /// [`auto_orient`](Pipeline::auto_orient) is off.
+    pub width: u32,
+    /// Height in pixels, in the same way.
+    pub height: u32,
+    /// How the picture is stored, as an EXIF orientation from 1 to 8. It is 1 for
+    /// upright pictures and those that do not say.
+    pub orientation: u8,
+    /// Whether it can have transparent parts.
+    pub has_alpha: bool,
 }
 
 /// All that is left is to encode.
@@ -152,6 +174,7 @@ pub struct Pipeline {
     fast_shrink: bool,
     crop: Option<(u32, u32, u32, u32)>,
     resize: Option<(u32, u32, Fit)>,
+    enlarge: bool,
     background: [u8; 3],
     format: Option<Format>,
     quality: u8,
@@ -169,6 +192,7 @@ impl fmt::Debug for Pipeline {
             .field("input", &format_args!("{input}"))
             .field("crop", &self.crop)
             .field("resize", &self.resize)
+            .field("enlarge", &self.enlarge)
             .field("format", &self.format)
             .finish_non_exhaustive()
     }
@@ -182,6 +206,7 @@ impl Pipeline {
             fast_shrink: true,
             crop: None,
             resize: None,
+            enlarge: true,
             background: [255; 3],
             format: None,
             quality: 80,
@@ -199,6 +224,22 @@ impl Pipeline {
     /// Resize with a Lanczos3 filter. A second call replaces the first.
     pub fn resize(mut self, width: u32, height: u32, fit: Fit) -> Self {
         self.resize = Some((width, height, fit));
+        self
+    }
+
+    /// Whether [`resize`](Self::resize) may make a small picture larger. On by
+    /// default.
+    ///
+    /// With this off, a box that is too large for the picture is first made
+    /// smaller, in the same shape, until nothing has to be enlarged:
+    ///
+    /// | 300x200 picture | on | off |
+    /// |---|---|---|
+    /// | `resize(800, 800, Fit::Inside)` | 800x533 | 300x200 |
+    /// | `resize(800, 800, Fit::Cover)` | 800x800 | 200x200 |
+    /// | `resize(800, 800, Fit::Fill)` | 800x800 | 200x200 |
+    pub fn enlarge(mut self, on: bool) -> Self {
+        self.enlarge = on;
         self
     }
 
@@ -260,6 +301,60 @@ impl Pipeline {
     pub fn max_memory(mut self, bytes: u64) -> Self {
         self.limits.max_memory = bytes;
         self
+    }
+
+    /// Read the size and format of the input, without decoding it.
+    ///
+    /// Only the headers are read, so the image data can still turn out to be
+    /// damaged. Crop, resize and the limits play no part, so this also tells the
+    /// size of an image that is over them. Only a PNG that could not fit in the
+    /// address space is an error.
+    ///
+    /// ```no_run
+    /// let upload = btrimg::open("upload");
+    /// let info = upload.info()?;
+    /// if info.width < 200 || info.height < 200 {
+    ///     println!("{}x{} is too small", info.width, info.height);
+    /// } else {
+    ///     upload.jpeg(80).save("photo.jpg")?;
+    /// }
+    /// # Ok::<(), btrimg::Error>(())
+    /// ```
+    pub fn info(&self) -> Result<Info> {
+        match &self.input {
+            Input::Path(p) => self.read_info(SeekBuffer::new(File::open(p)?)),
+            Input::Bytes(b) => self.read_info(ZCursor::new(&b[..])),
+        }
+    }
+
+    fn read_info(&self, mut input: impl BufRead + Seek) -> Result<Info> {
+        let format = sniff(&mut input)?;
+        let (width, height, orientation, has_alpha) = match format {
+            Format::Jpeg => {
+                let (width, height, orientation) = jpeg::read_info(input)?;
+                (width, height, orientation, false)
+            }
+            Format::Png => {
+                // Nothing is decoded, so there is nothing to limit.
+                let mut unlimited = Budget::new(Limits {
+                    max_pixels: u64::MAX,
+                    max_memory: u64::MAX,
+                });
+                let png = PngSource::new(input, &mut unlimited)?;
+                let info = png.info();
+                let has_alpha = info.format.has_alpha();
+                (info.width, info.height, png.orientation(), has_alpha)
+            }
+        };
+        let (width, height) = self.wanted_orientation(orientation).swap((width, height));
+        Ok(Info {
+            format,
+            // Both formats store at most 32 bits.
+            width: width as u32,
+            height: height as u32,
+            orientation: orientation.exif_value(),
+            has_alpha,
+        })
     }
 
     /// Run the pipeline and write the result to `path`.
@@ -448,7 +543,7 @@ impl Pipeline {
         let plan = match self.resize {
             Some((w, h, fit)) => {
                 let (w, h) = orientation.swap((w, h));
-                Some(plan_resize(size, (w, h, fit))?).filter(|p| !p.is_identity(size))
+                Some(plan_resize(size, (w, h, fit), self.enlarge)?).filter(|p| !p.is_identity(size))
             }
             None => None,
         };
@@ -550,13 +645,32 @@ impl ResizePlan {
     }
 }
 
-fn plan_resize((sw, sh): (usize, usize), (w, h, fit): (u32, u32, Fit)) -> Result<ResizePlan> {
+fn plan_resize(
+    (sw, sh): (usize, usize),
+    (w, h, fit): (u32, u32, Fit),
+    enlarge: bool,
+) -> Result<ResizePlan> {
     if w == 0 || h == 0 || w > 65535 || h > 65535 {
         return Err(Error::InvalidArgument(
             "output size must be 1 to 65535 px per side".into(),
         ));
     }
-    let (w, h) = (w as usize, h as usize);
+    let (mut w, mut h) = (w as usize, h as usize);
+    if !enlarge {
+        let (scale_x, scale_y) = (w as f64 / sw as f64, h as f64 / sh as f64);
+        // `Inside` leaves room on one side, which does not count.
+        let scale = match fit {
+            Fit::Inside => scale_x.min(scale_y),
+            Fit::Cover | Fit::Fill => scale_x.max(scale_y),
+        };
+        if scale > 1.0 {
+            let side = |n: usize, max: usize| ((n as f64 / scale).round() as usize).clamp(1, max);
+            (w, h) = match fit {
+                Fit::Inside => (sw, sh),
+                Fit::Cover | Fit::Fill => (side(w, sw), side(h, sh)),
+            };
+        }
+    }
     let (scale_x, scale_y) = (w as f64 / sw as f64, h as f64 / sh as f64);
     let whole = (Window::whole(sw), Window::whole(sh));
     Ok(match fit {
@@ -578,8 +692,11 @@ fn plan_resize((sw, sh): (usize, usize), (w, h, fit): (u32, u32, Fit)) -> Result
             let scale = scale_x.max(scale_y);
             let middle = |n: usize, target: usize| {
                 let len = (target as f64 / scale).min(n as f64);
+                let start = (n as f64 - len) / 2.0;
                 Window {
-                    start: (n as f64 - len) / 2.0,
+                    // At the original size this only trims. Half a pixel of offset
+                    // would blur it.
+                    start: if scale == 1.0 { start.floor() } else { start },
                     len,
                     ..Window::whole(n)
                 }
@@ -610,7 +727,7 @@ mod tests {
     #[test]
     fn plans_each_fit() {
         let plan = |w, h, fit| {
-            let p = plan_resize((6000, 4000), (w, h, fit)).unwrap();
+            let p = plan_resize((6000, 4000), (w, h, fit), true).unwrap();
             let (x, y) = p.windows;
             ((p.width, p.height), (x.start, x.len), (y.start, y.len))
         };
@@ -627,7 +744,32 @@ mod tests {
             plan(600, 100, Fit::Cover),
             ((600, 100), whole.0, (1500.0, 1000.0))
         );
-        assert!(plan_resize((10, 10), (0, 5, Fit::Fill)).is_err());
-        assert!(plan_resize((10, 10), (5, 70000, Fit::Fill)).is_err());
+        assert!(plan_resize((10, 10), (0, 5, Fit::Fill), true).is_err());
+        assert!(plan_resize((10, 10), (5, 70000, Fit::Fill), true).is_err());
+    }
+
+    #[test]
+    fn without_enlarging_the_box_shrinks_in_shape() {
+        let size = |source, w, h, fit| {
+            let p = plan_resize(source, (w, h, fit), false).unwrap();
+            (p.width, p.height)
+        };
+        let small = (300, 200);
+        assert_eq!(size(small, 800, 800, Fit::Inside), (300, 200));
+        assert_eq!(size(small, 800, 800, Fit::Cover), (200, 200));
+        assert_eq!(size(small, 800, 800, Fit::Fill), (200, 200));
+        assert_eq!(size(small, 1600, 400, Fit::Cover), (300, 75));
+        // Too large on one side only.
+        assert_eq!(size(small, 800, 100, Fit::Inside), (150, 100));
+        assert_eq!(size(small, 600, 100, Fit::Fill), (300, 50));
+        // Never a zero, and nothing changes when it is made smaller.
+        assert_eq!(size((3, 2), 65535, 1, Fit::Cover), (3, 1));
+        for fit in [Fit::Inside, Fit::Cover, Fit::Fill] {
+            let large = plan_resize((6000, 4000), (640, 480, fit), true).unwrap();
+            assert_eq!(
+                size((6000, 4000), 640, 480, fit),
+                (large.width, large.height)
+            );
+        }
     }
 }
