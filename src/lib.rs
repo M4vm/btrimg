@@ -34,6 +34,7 @@
 
 mod alpha;
 mod baseline;
+mod buffered;
 mod crop;
 mod error;
 mod idct;

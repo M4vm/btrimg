@@ -10,6 +10,7 @@ use zune_core::options::DecoderOptions;
 use zune_jpeg::{JpegDecoder, PlaneInfo, RawImcuRowStatus, SampleRatios, ScanlineReadStatus};
 
 use crate::baseline::{self, Header, Request};
+use crate::buffered;
 use crate::limits::Budget;
 use crate::orient::Orientation;
 use crate::resize::{Scaler, Window};
@@ -22,12 +23,14 @@ const STRIP_ROWS: usize = 16;
 
 pub(crate) struct JpegSource<T: ZByteReaderTrait> {
     decoder: JpegDecoder<T>,
-    /// Set when our own faster decoder can take this file.
-    baseline: Option<Header>,
+    /// Set when one of our own faster decoders can take this file.
+    header: Option<Header>,
     info: ImageInfo,
     orientation: Orientation,
-    /// Extra memory that reading by rows takes, as factors.
-    row_buffer: Option<[usize; 3]>,
+    /// Size of the whole image in `zune-jpeg`, and how many copies it needs for
+    /// planes and for rows.
+    coefficients: [usize; 3],
+    copies: (usize, usize),
     strip: Vec<u8>,
     strip_rows: usize,
     strip_pos: usize,
@@ -41,7 +44,7 @@ impl<T: BufRead + Seek> JpegSource<T> {
     /// Colour images come out as YCbCr when `keep_ycbcr` is set and the file
     /// allows it, otherwise as RGB.
     pub(crate) fn new(mut reader: T, keep_ycbcr: bool, budget: &mut Budget) -> Result<Self> {
-        let baseline = Header::read(&mut reader)?;
+        let own = Header::read(&mut reader)?;
         reader.seek(SeekFrom::Start(0))?;
         // Size is checked below, against our own limits.
         let options = DecoderOptions::default()
@@ -82,25 +85,24 @@ impl<T: BufRead + Seek> JpegSource<T> {
             height.next_multiple_of(16),
             half_samples,
         ];
-        let mut row_buffer = None;
-        if progressive {
-            // One copy, and a second only when read by rows.
-            budget.claim(&coefficients)?;
-            row_buffer = Some(coefficients);
-        } else if !is_interleaved(&mut decoder, components) {
-            budget.claim(&coefficients)?;
-            budget.claim(&coefficients)?;
-        }
+        let copies = if progressive {
+            (1, 2)
+        } else if is_interleaved(&mut decoder, components) {
+            (0, 0)
+        } else {
+            (2, 2)
+        };
         let orientation = decoder
             .exif()
             .map_or(Orientation::default(), |e| Orientation::from_exif(e));
         Ok(Self {
             decoder,
-            baseline: baseline
+            header: own
                 .filter(|h| (h.width, h.height, h.components.len()) == (width, height, components)),
             info,
             orientation,
-            row_buffer,
+            coefficients,
+            copies,
             strip: Vec::new(),
             strip_rows: 0,
             strip_pos: 0,
@@ -109,10 +111,13 @@ impl<T: BufRead + Seek> JpegSource<T> {
 
     /// Claims what `next_row` needs. Not required before `into_resized`.
     pub(crate) fn into_rows(self, budget: &mut Budget) -> Result<Self> {
-        if let Some(factors) = self.row_buffer {
-            budget.claim(&factors)?;
-        }
+        self.claim_coefficients(self.copies.1, budget)?;
         Ok(self)
+    }
+
+    fn claim_coefficients(&self, copies: usize, budget: &mut Budget) -> Result<()> {
+        let [w, h, half_samples] = self.coefficients;
+        budget.claim(&[w, h, half_samples, copies])
     }
 
     pub(crate) fn orientation(&self) -> Orientation {
@@ -201,6 +206,7 @@ pub(crate) struct PlanarResize<T: ZByteReaderTrait> {
 
 enum PlaneDecoder<T: ZByteReaderTrait> {
     Baseline(Box<baseline::Decoder<T>>),
+    Buffered(Box<buffered::Decoder<T>>),
     Zune(Box<JpegDecoder<T>>),
 }
 
@@ -263,7 +269,7 @@ impl<T: BufRead + Seek> JpegSource<T> {
         budget: &mut Budget,
     ) -> Result<PlanarResize<T>> {
         // Samples per MCU, or relative to the other planes.
-        let factors: Vec<(usize, usize)> = match &self.baseline {
+        let factors: Vec<(usize, usize)> = match &self.header {
             Some(header) => header.components.iter().map(|c| (c.h, c.v)).collect(),
             None => {
                 let raw = self.decoder.raw_output();
@@ -280,6 +286,9 @@ impl<T: BufRead + Seek> JpegSource<T> {
         let v_max = factors.iter().map(|f| f.1).max().unwrap_or(1);
         let mcu_columns = self.info.width.div_ceil(8 * h_max);
 
+        if self.header.is_none() {
+            self.claim_coefficients(self.copies.0, budget)?;
+        }
         let mut planes = Vec::with_capacity(factors.len());
         let mut requests = Vec::with_capacity(factors.len());
         for (i, &(h, v)) in factors.iter().enumerate() {
@@ -296,7 +305,7 @@ impl<T: BufRead + Seek> JpegSource<T> {
             } else {
                 (width, height, windows)
             };
-            let size = if shrink && self.baseline.is_some() {
+            let size = if shrink && self.header.is_some() {
                 let ratio = |w: Window, factor: usize, max: usize, out: usize| {
                     w.len * factor as f64 / max as f64 / out as f64
                 };
@@ -308,7 +317,7 @@ impl<T: BufRead + Seek> JpegSource<T> {
             };
             let columns = scale_window(windows.0, self.info.width, h * size, h_max * 8);
             let lines = scale_window(windows.1, self.info.height, v * size, v_max * 8);
-            let stride = match &self.baseline {
+            let stride = match &self.header {
                 Some(_) => mcu_columns * h * size,
                 None => (self.info.width * h).div_ceil(h_max),
             };
@@ -340,7 +349,12 @@ impl<T: BufRead + Seek> JpegSource<T> {
             height,
             format,
         };
-        let decoder = match self.baseline {
+        let decoder = match self.header {
+            Some(header) if header.buffered => {
+                let input = self.decoder.into_inner();
+                let decoder = buffered::Decoder::new(input, header, requests, shrink, budget)?;
+                PlaneDecoder::Buffered(Box::new(decoder))
+            }
             Some(header) => {
                 let input = self.decoder.into_inner();
                 PlaneDecoder::Baseline(Box::new(baseline::Decoder::new(input, header, requests)?))
@@ -401,6 +415,11 @@ impl<T: BufRead + Seek> PlanarResize<T> {
         let mut targets: Vec<&mut [u8]> = self.planes.iter_mut().map(Plane::make_room).collect();
         match &mut self.decoder {
             PlaneDecoder::Baseline(decoder) => {
+                decoder.next_row(&mut targets)?;
+                self.planes.iter_mut().for_each(|p| p.end += p.strip_rows);
+                Ok(())
+            }
+            PlaneDecoder::Buffered(decoder) => {
                 decoder.next_row(&mut targets)?;
                 self.planes.iter_mut().for_each(|p| p.end += p.strip_rows);
                 Ok(())
