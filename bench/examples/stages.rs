@@ -2,7 +2,7 @@
 use std::{fs::File, hint::black_box, io::BufReader, time::Instant};
 use zune_jpeg::{
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
-    JpegDecoder, ScanlineReadStatus,
+    JpegDecoder, RawImcuRowStatus, ScanlineReadStatus,
 };
 
 fn time(name: &str, mut f: impl FnMut()) {
@@ -65,4 +65,18 @@ fn main() {
             )
         });
     }
+    time("raw planes, memory", || {
+        let mut d = JpegDecoder::new(ZCursor::new(&data));
+        d.decode_headers().unwrap();
+        let mut raw = d.raw_output();
+        let n = raw.num_components().unwrap();
+        let layout = raw.layout().unwrap();
+        let strides: Vec<usize> = layout[..n].iter().map(|p| p.stride).collect();
+        let mut store: Vec<Vec<u8>> =
+            layout[..n].iter().map(|p| vec![0; p.stride * p.vertical_sampling_factor * 8]).collect();
+        let mut planes: Vec<&mut [u8]> = store.iter_mut().map(Vec::as_mut_slice).collect();
+        while let RawImcuRowStatus::RowReady { .. } = raw.decode_next_imcu_row(&mut planes, &strides).unwrap() {
+            black_box(&planes);
+        }
+    });
 }

@@ -53,13 +53,13 @@ use zune_core::bytestream::ZCursor;
 use alpha::{Flatten, Premultiply, Unpremultiply};
 use crop::{Crop, Rect};
 pub use error::{Error, Result};
-use jpeg::JpegSource;
+use jpeg::{JpegSource, ToRgb};
 use limits::{Budget, Limits};
 use orient::{Orient, Orientation};
 use png::PngSource;
 use reader::SeekBuffer;
 use resize::{Resize, Window};
-use row::{PixelFormat, RowSource};
+use row::{ImageInfo, PixelFormat, RowSource};
 
 /// How [`Pipeline::resize`] treats the requested box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,47 +262,118 @@ impl Pipeline {
         let mut budget = Budget::new(self.limits);
         let from = sniff(&mut input)?;
         let to = self.format.unwrap_or(from);
-        let mut source: Box<dyn RowSource>;
-        let mut orientation;
-        match from {
+        let (source, orientation) = match from {
             Format::Jpeg => {
-                let jpeg = JpegSource::new(input, to == Format::Jpeg, &mut budget)?;
-                orientation = jpeg.orientation();
-                source = Box::new(jpeg);
+                let mut jpeg = JpegSource::new(input, to == Format::Jpeg, &mut budget)?;
+                let orientation = self.wanted_orientation(jpeg.orientation());
+                let (rect, plan) = self.plan(jpeg.info(), orientation)?;
+                // Turning could split the repeated colour samples.
+                let half_chroma = to == Format::Jpeg
+                    && jpeg::halves_chroma(self.quality)
+                    && orientation == Orientation::default();
+                let source = match plan {
+                    Some(plan) if jpeg.is_planar() => {
+                        let ResizePlan {
+                            windows,
+                            width,
+                            height,
+                        } = plan.offset(rect);
+                        let resized =
+                            jpeg.into_resized(windows, width, height, half_chroma, &mut budget)?;
+                        if to == Format::Png && resized.info().format == PixelFormat::YCbCr {
+                            Box::new(ToRgb::new(resized)) as Box<dyn RowSource>
+                        } else {
+                            Box::new(resized)
+                        }
+                    }
+                    plan => self.crop_and_resize(
+                        jpeg.into_rows(&mut budget)?,
+                        rect,
+                        plan,
+                        to,
+                        &mut budget,
+                    )?,
+                };
+                (source, orientation)
             }
             Format::Png => {
                 let png = PngSource::new(input, &mut budget)?;
-                orientation = png.orientation();
-                source = Box::new(png);
+                let orientation = self.wanted_orientation(png.orientation());
+                let (rect, plan) = self.plan(png.info(), orientation)?;
+                (
+                    self.crop_and_resize(png, rect, plan, to, &mut budget)?,
+                    orientation,
+                )
             }
-        }
-        if !self.auto_orient {
-            orientation = Orientation::default();
-        }
-
-        // The crop and target sizes describe the upright picture. Turning it is
-        // cheapest at the end, so they are converted to the stored layout.
-        let stored = (source.info().width, source.info().height);
-        if let Some(crop) = self.crop {
-            let rect = orientation.to_stored(crop_rect(crop, orientation.swap(stored))?, stored);
-            source = Box::new(Crop::new(source, rect));
-        }
-        if to == Format::Jpeg && source.info().format.has_alpha() {
-            source = Box::new(Flatten::new(source, self.background));
-        }
-        if let Some((w, h, fit)) = self.resize {
-            let info = source.info();
-            let (w, h) = orientation.swap((w, h));
-            let plan = plan_resize((info.width, info.height), (w, h, fit))?;
-            if !plan.is_identity((info.width, info.height)) {
-                source = resize(source, plan, &mut budget)?;
-            }
-        }
+        };
+        let mut source = source;
         if orientation != Orientation::default() {
             source = Box::new(Orient::new(source, orientation, &mut budget)?);
         }
         debug_assert!(to == Format::Jpeg || source.info().format != PixelFormat::YCbCr);
         Ok((source, to))
+    }
+}
+
+impl Pipeline {
+    fn wanted_orientation(&self, stored: Orientation) -> Orientation {
+        if self.auto_orient {
+            stored
+        } else {
+            Orientation::default()
+        }
+    }
+
+    /// The part of the stored image to use, and how to resize it if needed.
+    ///
+    /// The crop and target sizes describe the upright picture. Turning it is
+    /// cheapest at the end, so they are converted to the stored layout.
+    fn plan(
+        &self,
+        info: ImageInfo,
+        orientation: Orientation,
+    ) -> Result<(Rect, Option<ResizePlan>)> {
+        let stored = (info.width, info.height);
+        let rect = match self.crop {
+            Some(crop) => orientation.to_stored(crop_rect(crop, orientation.swap(stored))?, stored),
+            None => Rect {
+                x: 0,
+                y: 0,
+                width: info.width,
+                height: info.height,
+            },
+        };
+        let size = (rect.width, rect.height);
+        let plan = match self.resize {
+            Some((w, h, fit)) => {
+                let (w, h) = orientation.swap((w, h));
+                Some(plan_resize(size, (w, h, fit))?).filter(|p| !p.is_identity(size))
+            }
+            None => None,
+        };
+        Ok((rect, plan))
+    }
+
+    fn crop_and_resize(
+        &self,
+        source: impl RowSource + 'static,
+        rect: Rect,
+        plan: Option<ResizePlan>,
+        to: Format,
+        budget: &mut Budget,
+    ) -> Result<Box<dyn RowSource>> {
+        let info = source.info();
+        let mut source: Box<dyn RowSource> = Box::new(source);
+        if (rect.width, rect.height) != (info.width, info.height) {
+            source = Box::new(Crop::new(source, rect));
+        }
+        if to == Format::Jpeg && info.format.has_alpha() {
+            source = Box::new(Flatten::new(source, self.background));
+        }
+        match plan {
+            Some(plan) => resize(source, plan, budget),
+            None => Ok(source),
+        }
     }
 }
 
@@ -362,6 +433,16 @@ struct ResizePlan {
 }
 
 impl ResizePlan {
+    /// Moves a plan made for a cropped image onto the whole one.
+    fn offset(mut self, rect: Rect) -> Self {
+        for (window, by) in [(&mut self.windows.0, rect.x), (&mut self.windows.1, rect.y)] {
+            window.start += by as f64;
+            window.from += by;
+            window.to += by;
+        }
+        self
+    }
+
     fn is_identity(&self, (sw, sh): (usize, usize)) -> bool {
         // With `Cover` an equal size also means nothing is trimmed.
         (self.width, self.height) == (sw, sh)
@@ -399,6 +480,7 @@ fn plan_resize((sw, sh): (usize, usize), (w, h, fit): (u32, u32, Fit)) -> Result
                 Window {
                     start: (n as f64 - len) / 2.0,
                     len,
+                    ..Window::whole(n)
                 }
             };
             ResizePlan {

@@ -12,6 +12,8 @@ use crate::Result;
 const LOBES: f64 = 3.0;
 /// Horizontal taps are zero-padded to this multiple so the kernel has no tail.
 const TAP_ALIGN: usize = 4;
+/// The same for single planes, which are filtered 16 samples at a time.
+const PLANE_TAP_ALIGN: usize = 16;
 /// The RGB kernel loads 16 bytes for every 12 it uses.
 const LOAD_SLACK: usize = 4;
 /// Samples per block in the vertical pass.
@@ -35,6 +37,10 @@ fn lanczos3(x: f64) -> f64 {
 pub(crate) struct Window {
     pub start: f64,
     pub len: f64,
+    /// Samples the filter may read. These can reach past the window, which
+    /// gives a smoother edge than stopping there.
+    pub from: usize,
+    pub to: usize,
 }
 
 impl Window {
@@ -42,21 +48,24 @@ impl Window {
         Self {
             start: 0.0,
             len: len as f64,
+            from: 0,
+            to: len,
         }
     }
 
     /// Upper bound on the weights needed per output sample.
-    fn max_taps(self, src: usize, dst: usize) -> usize {
+    fn max_taps(self, dst: usize, align: usize) -> usize {
         let support = LOBES * (self.len / dst as f64).max(1.0);
         ((2.0 * support).ceil() as usize + 2)
-            .min(src)
-            .next_multiple_of(TAP_ALIGN)
+            .min(self.to - self.from)
+            .next_multiple_of(align)
     }
 }
 
 /// Fixed-point filter weights for every output position along one axis.
 struct Weights {
     starts: Vec<usize>,
+    last_start: usize,
     /// `stride` weights per output position.
     coeffs: Vec<i16>,
     stride: usize,
@@ -64,8 +73,8 @@ struct Weights {
 }
 
 impl Weights {
-    /// Maps `window`, a part of the `src` samples, onto `dst` samples.
-    fn new(src: usize, window: Window, dst: usize, align: usize, max_bits: u32) -> Self {
+    /// Maps `window` onto `dst` samples.
+    fn new(window: Window, dst: usize, align: usize, max_bits: u32) -> Self {
         let scale = window.len / dst as f64;
         let filter_scale = scale.max(1.0);
         let support = LOBES * filter_scale;
@@ -73,8 +82,8 @@ impl Weights {
         let windows: Vec<(usize, Vec<f64>)> = (0..dst)
             .map(|i| {
                 let centre = window.start + (i as f64 + 0.5) * scale;
-                let start = (centre - support).floor().max(0.0) as usize;
-                let end = ((centre + support).ceil() as usize).min(src);
+                let start = ((centre - support).floor().max(0.0) as usize).max(window.from);
+                let end = ((centre + support).ceil() as usize).min(window.to);
                 let mut w: Vec<f64> = (start..end)
                     .map(|j| lanczos3((j as f64 + 0.5 - centre) / filter_scale))
                     .collect();
@@ -109,6 +118,7 @@ impl Weights {
             }
         }
         Self {
+            last_start: windows.iter().map(|(s, _)| *s).max().unwrap_or(0),
             starts: windows.iter().map(|(s, _)| *s).collect(),
             coeffs,
             stride,
@@ -116,16 +126,25 @@ impl Weights {
         }
     }
 
+    /// Panics unless every sample the plane kernels load is there.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn assert_plane_fits(&self, padded: &[u8]) {
+        assert!(self.stride.is_multiple_of(PLANE_TAP_ALIGN));
+        assert!(self.coeffs.len() == self.starts.len() * self.stride);
+        assert!(self.last_start + self.stride <= padded.len());
+    }
+
     fn row(&self, i: usize) -> &[i16] {
         &self.coeffs[i * self.stride..][..self.stride]
     }
 }
 
-pub(crate) struct Resize<S> {
-    source: S,
-    info: ImageInfo,
-    src_height: usize,
+/// Resizes rows that are pushed in, one image or colour plane at a time.
+pub(crate) struct Scaler {
     channels: usize,
+    row_len: usize,
+    /// Rows below this one are out of reach.
+    src_end: usize,
     horizontal: Weights,
     vertical: Weights,
     /// Copy of the source row followed by zeros, so the kernels can always
@@ -135,59 +154,118 @@ pub(crate) struct Resize<S> {
     ring: Vec<i16>,
     rows_read: usize,
     rows_written: usize,
-    out: Vec<u8>,
 }
 
-impl<S: RowSource> Resize<S> {
-    /// Scales the given part of the source to `width` by `height`, neither of
-    /// which may be zero. The windows must lie inside the source.
+impl Scaler {
+    /// Scales the given part of a `src_width` wide source to `width` by
+    /// `height`, neither of which may be zero.
     pub(crate) fn new(
-        source: S,
+        src_width: usize,
+        channels: usize,
         (columns, lines): (Window, Window),
         width: usize,
         height: usize,
         budget: &mut Budget,
     ) -> Result<Self> {
-        let src = source.info();
-        let channels = src.format.channels();
-        let x_taps = columns.max_taps(src.width, width);
-        let y_taps = lines.max_taps(src.height, height);
+        let align = if channels == 1 {
+            PLANE_TAP_ALIGN
+        } else {
+            TAP_ALIGN
+        };
+        let (x_taps, y_taps) = (columns.max_taps(width, align), lines.max_taps(height, 1));
         // Two bytes per ring sample, and ten per weight while building them.
         budget.claim(&[width, channels, y_taps, 2])?;
         budget.claim(&[width, x_taps, 10])?;
         budget.claim(&[height, y_taps, 10])?;
         // The caps keep both passes inside i32 for any overshoot Lanczos makes.
-        let horizontal = Weights::new(src.width, columns, width, TAP_ALIGN, 21);
-        let vertical = Weights::new(src.height, lines, height, 1, 15);
+        let horizontal = Weights::new(columns, width, align, 21);
+        let vertical = Weights::new(lines, height, 1, 15);
+        let row_len = width * channels;
+        Ok(Self {
+            channels,
+            row_len,
+            src_end: lines.to,
+            padded: vec![0; (src_width + horizontal.stride) * channels + LOAD_SLACK],
+            ring: vec![0; row_len * vertical.stride],
+            horizontal,
+            vertical,
+            rows_read: 0,
+            rows_written: 0,
+        })
+    }
+
+    fn reach(&self) -> std::ops::Range<usize> {
+        let start = self.vertical.starts[self.rows_written];
+        start..(start + self.vertical.stride).min(self.src_end)
+    }
+
+    /// Whether the next output row needs another source row first.
+    pub(crate) fn needs_row(&self) -> bool {
+        self.rows_read < self.reach().end
+    }
+
+    /// Takes the next source row. Only call this when `needs_row` says so.
+    pub(crate) fn push(&mut self, row: &[u8]) {
+        // Rows above the window are only counted.
+        if self.rows_read >= self.reach().start {
+            self.padded[..row.len()].copy_from_slice(row);
+            let slot = self.rows_read % self.vertical.stride;
+            let out = &mut self.ring[slot * self.row_len..][..self.row_len];
+            horizontal_pass(&self.padded, self.channels, &self.horizontal, out);
+        }
+        self.rows_read += 1;
+    }
+
+    /// Writes the next output row, once `needs_row` is false.
+    pub(crate) fn pull(&mut self, out: &mut [u8]) {
+        let y = self.rows_written;
+        vertical_pass(
+            &self.ring,
+            self.reach(),
+            self.vertical.row(y),
+            self.vertical.bits,
+            out,
+        );
+        self.rows_written += 1;
+    }
+}
+
+pub(crate) struct Resize<S> {
+    source: S,
+    info: ImageInfo,
+    scaler: Scaler,
+    out: Vec<u8>,
+}
+
+impl<S: RowSource> Resize<S> {
+    /// The windows must lie inside the source.
+    pub(crate) fn new(
+        source: S,
+        windows: (Window, Window),
+        width: usize,
+        height: usize,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let src = source.info();
         let info = ImageInfo {
             width,
             height,
             format: src.format,
         };
+        let scaler = Scaler::new(
+            src.width,
+            src.format.channels(),
+            windows,
+            width,
+            height,
+            budget,
+        )?;
         Ok(Self {
             source,
             info,
-            src_height: src.height,
-            channels,
-            padded: vec![0; (src.width + horizontal.stride) * channels + LOAD_SLACK],
-            ring: vec![0; info.row_len() * vertical.stride],
-            horizontal,
-            vertical,
-            rows_read: 0,
-            rows_written: 0,
+            scaler,
             out: vec![0; info.row_len()],
         })
-    }
-
-    fn read_row(&mut self) -> Result<()> {
-        let row = self.source.next_row()?;
-        self.padded[..row.len()].copy_from_slice(row);
-        let len = self.info.row_len();
-        let slot = self.rows_read % self.vertical.stride;
-        let out = &mut self.ring[slot * len..][..len];
-        horizontal_pass(&self.padded, self.channels, &self.horizontal, out);
-        self.rows_read += 1;
-        Ok(())
     }
 }
 
@@ -197,54 +275,40 @@ impl<S: RowSource> RowSource for Resize<S> {
     }
 
     fn next_row(&mut self) -> Result<&[u8]> {
-        let y = self.rows_written;
-        let start = self.vertical.starts[y];
-        let end = (start + self.vertical.stride).min(self.src_height);
-        while self.rows_read < end {
-            if self.rows_read < start {
-                // Above the window: no output row needs it.
-                self.source.next_row()?;
-                self.rows_read += 1;
-            } else {
-                self.read_row()?;
-            }
+        while self.scaler.needs_row() {
+            self.scaler.push(self.source.next_row()?);
         }
-        vertical_pass(
-            &self.ring,
-            start..end,
-            self.vertical.row(y),
-            self.vertical.bits,
-            &mut self.out,
-        );
-        self.rows_written += 1;
+        self.scaler.pull(&mut self.out);
         Ok(&self.out)
     }
 }
 
 fn horizontal_pass(padded: &[u8], channels: usize, weights: &Weights, out: &mut [i16]) {
-    #[cfg(target_arch = "x86_64")]
-    if channels >= 3 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 support was just checked.
-        return unsafe {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if simd::available() {
+        // SAFETY: the CPU features were just checked.
+        unsafe {
             match channels {
-                3 => avx2::horizontal::<3>(padded, weights, out),
-                _ => avx2::horizontal::<4>(padded, weights, out),
+                1 => return simd::horizontal_plane(padded, weights, out),
+                3 => return simd::horizontal::<3>(padded, weights, out),
+                4 => return simd::horizontal::<4>(padded, weights, out),
+                _ => {}
             }
-        };
+        }
     }
     match channels {
         4 => horizontal_scalar::<4>(padded, weights, out),
-        2 => horizontal_scalar::<2>(padded, weights, out),
         3 => horizontal_scalar::<3>(padded, weights, out),
+        2 => horizontal_scalar::<2>(padded, weights, out),
         _ => horizontal_scalar::<1>(padded, weights, out),
     }
 }
 
 fn vertical_pass(ring: &[i16], rows: Range<usize>, coeffs: &[i16], bits: u32, out: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 support was just checked.
-        return unsafe { avx2::vertical(ring, rows, coeffs, bits, out) };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if simd::available() {
+        // SAFETY: the CPU features were just checked.
+        return unsafe { simd::vertical(ring, rows, coeffs, bits, out) };
     }
     vertical_generic(ring, rows, coeffs, bits, out, 0);
 }
@@ -298,12 +362,77 @@ fn vertical_generic(
     }
 }
 
+/// AVX2 kernels. They give exactly the same results as the portable ones.
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
+mod simd {
     use std::arch::x86_64::*;
     use std::ops::Range;
 
-    use super::{vertical_generic, Weights, LOAD_SLACK, MID_BITS};
+    use super::{vertical_generic, Weights, LOAD_SLACK, MID_BITS, PLANE_TAP_ALIGN};
+
+    pub(super) fn available() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    /// Filters one plane, making four output samples per step.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn horizontal_plane(padded: &[u8], weights: &Weights, out: &mut [i16]) {
+        let stride = weights.stride;
+        weights.assert_plane_fits(padded);
+        let shift = weights.bits - MID_BITS;
+        let round = _mm_set1_epi32(1 << (shift - 1));
+        let shift = _mm_cvtsi32_si128(shift as i32);
+        let finish = |[a, b, c, d]: [__m256i; 4]| {
+            let v = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+            let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let v = _mm_sra_epi32(_mm_add_epi32(v, round), shift);
+            _mm_packs_epi32(v, v)
+        };
+        let sum = |start: usize, coeffs: *const i16| {
+            let mut sum = _mm256_setzero_si256();
+            for k in (0..stride).step_by(PLANE_TAP_ALIGN) {
+                // SAFETY: `start` is one of `weights.starts`, so by the check above,
+                // `start + stride` is within `padded`. `coeffs` points at the
+                // `stride` weights that go with it.
+                let (p, c) = unsafe {
+                    (
+                        _mm_loadu_si128(padded.as_ptr().add(start + k).cast()),
+                        _mm256_loadu_si256(coeffs.add(k).cast()),
+                    )
+                };
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_cvtepu8_epi16(p), c));
+            }
+            sum
+        };
+
+        let mut starts = weights.starts.chunks_exact(4);
+        let mut coeffs = weights.coeffs.chunks_exact(4 * stride);
+        let mut blocks = out.chunks_exact_mut(4);
+        for ((s, c), out) in (&mut starts).zip(&mut coeffs).zip(&mut blocks) {
+            let c = c.as_ptr();
+            // SAFETY: the chunk holds the weights of four samples.
+            let sums = unsafe {
+                [
+                    sum(s[0], c),
+                    sum(s[1], c.add(stride)),
+                    sum(s[2], c.add(2 * stride)),
+                    sum(s[3], c.add(3 * stride)),
+                ]
+            };
+            // SAFETY: `out` is exactly 8 bytes.
+            unsafe { _mm_storel_epi64(out.as_mut_ptr().cast(), finish(sums)) };
+        }
+        let coeffs = coeffs.remainder().chunks_exact(stride);
+        for ((&s, c), out) in starts
+            .remainder()
+            .iter()
+            .zip(coeffs)
+            .zip(blocks.into_remainder())
+        {
+            let zero = _mm256_setzero_si256();
+            *out = _mm_extract_epi16::<0>(finish([sum(s, c.as_ptr()), zero, zero, zero])) as i16;
+        }
+    }
 
     /// Filters 16 samples per step, taking source rows two at a time.
     #[target_feature(enable = "avx2")]
@@ -419,6 +548,140 @@ mod avx2 {
             if CH == 4 {
                 out[3] = _mm_extract_epi16::<3>(sum) as i16;
             }
+        }
+    }
+}
+
+/// NEON kernels. They give exactly the same results as the portable ones.
+#[cfg(target_arch = "aarch64")]
+mod simd {
+    use std::arch::aarch64::*;
+    use std::ops::Range;
+
+    use super::{vertical_generic, Weights, LOAD_SLACK, MID_BITS, PLANE_TAP_ALIGN};
+
+    pub(super) fn available() -> bool {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn vertical(
+        ring: &[i16],
+        rows: Range<usize>,
+        coeffs: &[i16],
+        bits: u32,
+        out: &mut [u8],
+    ) {
+        let len = out.len();
+        let slots = coeffs.len();
+        let taps: Vec<(&[i16], i16)> = rows
+            .clone()
+            .zip(coeffs)
+            .map(|(y, &c)| (&ring[(y % slots) * len..][..len], c))
+            .collect();
+        let shift = bits + MID_BITS;
+        let round = vdupq_n_s32(1 << (shift - 1));
+        let shift = vdupq_n_s32(-(shift as i32));
+
+        let whole = len / 8 * 8;
+        for (block, out) in out[..whole].chunks_exact_mut(8).enumerate() {
+            let x = block * 8;
+            let (mut low, mut high) = (round, round);
+            for &(row, c) in &taps {
+                // SAFETY: `row` holds `len` samples and x + 8 <= len.
+                let v = unsafe { vld1q_s16(row.as_ptr().add(x)) };
+                low = vmlal_n_s16(low, vget_low_s16(v), c);
+                high = vmlal_high_n_s16(high, v, c);
+            }
+            let v = vcombine_s16(
+                vqmovn_s32(vshlq_s32(low, shift)),
+                vqmovn_s32(vshlq_s32(high, shift)),
+            );
+            // SAFETY: `out` is exactly 8 bytes.
+            unsafe { vst1_u8(out.as_mut_ptr(), vqmovun_s16(v)) };
+        }
+        vertical_generic(ring, rows, coeffs, bits, out, whole);
+    }
+
+    /// Filters one plane.
+    #[target_feature(enable = "neon")]
+    pub(super) fn horizontal_plane(padded: &[u8], weights: &Weights, out: &mut [i16]) {
+        let stride = weights.stride;
+        weights.assert_plane_fits(padded);
+        let shift = weights.bits - MID_BITS;
+        let rows = weights.coeffs.chunks_exact(stride);
+        for ((&start, coeffs), out) in weights.starts.iter().zip(rows).zip(out) {
+            let pixels = &padded[start..][..stride];
+            let (mut a, mut b) = (vdupq_n_s32(0), vdupq_n_s32(0));
+            for k in (0..stride).step_by(PLANE_TAP_ALIGN) {
+                // SAFETY: both slices hold `stride` items, a multiple of 16.
+                let (p, c, d) = unsafe {
+                    (
+                        vld1q_u8(pixels.as_ptr().add(k)),
+                        vld1q_s16(coeffs.as_ptr().add(k)),
+                        vld1q_s16(coeffs.as_ptr().add(k + 8)),
+                    )
+                };
+                let low = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p)));
+                let high = vreinterpretq_s16_u16(vmovl_high_u8(p));
+                a = vmlal_s16(a, vget_low_s16(low), vget_low_s16(c));
+                b = vmlal_high_s16(b, low, c);
+                a = vmlal_s16(a, vget_low_s16(high), vget_low_s16(d));
+                b = vmlal_high_s16(b, high, d);
+            }
+            let sum = vaddvq_s32(vaddq_s32(a, b)) + (1 << (shift - 1));
+            *out = (sum >> shift).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+    }
+
+    /// Filters four RGB or RGBA pixels per step, all channels at once.
+    #[target_feature(enable = "neon")]
+    pub(super) fn horizontal<const CH: usize>(padded: &[u8], weights: &Weights, out: &mut [i16]) {
+        const { assert!(CH == 3 || CH == 4) };
+        // Groups four samples of each channel: r r r r g g g g ...
+        let order: [u8; 16] = if CH == 3 {
+            [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, 255, 255, 255, 255]
+        } else {
+            [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+        };
+        // SAFETY: `order` is exactly 16 bytes.
+        let order = unsafe { vld1q_u8(order.as_ptr()) };
+        let shift = weights.bits - MID_BITS;
+        let round = vdupq_n_s32(1 << (shift - 1));
+        let shift = vdupq_n_s32(-(shift as i32));
+        let rows = weights.coeffs.chunks_exact(weights.stride);
+        for ((&start, coeffs), out) in weights
+            .starts
+            .iter()
+            .zip(rows)
+            .zip(out.chunks_exact_mut(CH))
+        {
+            let pixels = &padded[start * CH..][..weights.stride * CH + LOAD_SLACK];
+            let mut sums = [vdupq_n_s32(0); 4];
+            for (i, c) in coeffs.chunks_exact(4).enumerate() {
+                // SAFETY: the load covers 16 bytes from 4 * CH * i. `i` is below
+                // stride / 4, so it ends within stride * CH + LOAD_SLACK, the
+                // length of `pixels`. `c` holds exactly four weights.
+                let (p, c) = unsafe {
+                    (
+                        vld1q_u8(pixels.as_ptr().add(i * 4 * CH)),
+                        vld1_s16(c.as_ptr()),
+                    )
+                };
+                let p = vqtbl1q_u8(p, order);
+                let low = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p)));
+                let high = vreinterpretq_s16_u16(vmovl_high_u8(p));
+                sums[0] = vmlal_s16(sums[0], vget_low_s16(low), c);
+                sums[1] = vmlal_s16(sums[1], vget_high_s16(low), c);
+                sums[2] = vmlal_s16(sums[2], vget_low_s16(high), c);
+                sums[3] = vmlal_s16(sums[3], vget_high_s16(high), c);
+            }
+            let sum = vpaddq_s32(vpaddq_s32(sums[0], sums[1]), vpaddq_s32(sums[2], sums[3]));
+            let four = vqmovn_s32(vshlq_s32(vaddq_s32(sum, round), shift));
+            let mut all = [0i16; 4];
+            // SAFETY: `all` is exactly 8 bytes.
+            unsafe { vst1_s16(all.as_mut_ptr(), four) };
+            out.copy_from_slice(&all[..CH]);
         }
     }
 }
@@ -554,9 +817,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_matches_scalar() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn simd_matches_scalar() {
+        if !simd::available() {
             return;
         }
         for (sw, w) in [
@@ -569,19 +832,26 @@ mod tests {
             (50, 333),
             (4000, 7),
         ] {
-            let weights = Weights::new(sw, Window::whole(sw), w, TAP_ALIGN, 21);
-            for ch in [3, 4] {
+            let weights = Weights::new(Window::whole(sw), w, PLANE_TAP_ALIGN, 21);
+            for ch in [1, 3, 4] {
                 let mut padded: Vec<u8> = (0..sw * ch).map(noise).collect();
                 padded.resize((sw + weights.stride) * ch + LOAD_SLACK, 0);
                 let (mut a, mut b) = (vec![0; w * ch], vec![0; w * ch]);
-                // SAFETY: AVX2 support was checked above.
+                // SAFETY: the CPU features were checked above.
                 unsafe {
-                    if ch == 3 {
-                        horizontal_scalar::<3>(&padded, &weights, &mut a);
-                        avx2::horizontal::<3>(&padded, &weights, &mut b);
-                    } else {
-                        horizontal_scalar::<4>(&padded, &weights, &mut a);
-                        avx2::horizontal::<4>(&padded, &weights, &mut b);
+                    match ch {
+                        1 => {
+                            horizontal_scalar::<1>(&padded, &weights, &mut a);
+                            simd::horizontal_plane(&padded, &weights, &mut b);
+                        }
+                        3 => {
+                            horizontal_scalar::<3>(&padded, &weights, &mut a);
+                            simd::horizontal::<3>(&padded, &weights, &mut b);
+                        }
+                        _ => {
+                            horizontal_scalar::<4>(&padded, &weights, &mut a);
+                            simd::horizontal::<4>(&padded, &weights, &mut b);
+                        }
                     }
                 }
                 assert_eq!(a, b, "{sw} -> {w}, {ch} channels");
@@ -590,9 +860,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_vertical_matches_scalar() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn simd_vertical_matches_scalar() {
+        if !simd::available() {
             return;
         }
         for (sh, h, len) in [
@@ -602,7 +872,7 @@ mod tests {
             (30, 47, 33),
             (2, 3, 48),
         ] {
-            let weights = Weights::new(sh, Window::whole(sh), h, 1, 15);
+            let weights = Weights::new(Window::whole(sh), h, 1, 15);
             // More than the 255 << MID_BITS that a real row reaches.
             let ring: Vec<i16> = (0..len * weights.stride)
                 .map(|i| i16::from(noise(i)) * 80 - 2000)
@@ -611,8 +881,8 @@ mod tests {
                 let rows = weights.starts[y]..(weights.starts[y] + weights.stride).min(sh);
                 let (mut a, mut b) = (vec![0; len], vec![0; len]);
                 vertical_generic(&ring, rows.clone(), weights.row(y), weights.bits, &mut a, 0);
-                // SAFETY: AVX2 support was checked above.
-                unsafe { avx2::vertical(&ring, rows, weights.row(y), weights.bits, &mut b) };
+                // SAFETY: the CPU features were checked above.
+                unsafe { simd::vertical(&ring, rows, weights.row(y), weights.bits, &mut b) };
                 assert_eq!(a, b, "{sh} -> {h}, row {y}");
             }
         }
@@ -629,10 +899,12 @@ mod tests {
             Window {
                 start: 7.0,
                 len: 11.0,
+                ..Window::whole(40)
             },
             Window {
                 start: 12.0,
                 len: 5.0,
+                ..Window::whole(30)
             },
         );
         let mut r = Resize::new(src, window, 11, 5, &mut Budget::new(Limits::default())).unwrap();
@@ -646,9 +918,9 @@ mod tests {
     fn ring_only_holds_the_filter_window() {
         let r = resize(pixels(60, 4000, PixelFormat::Luma, |_| 0), 8, 533);
         assert!(
-            r.vertical.stride <= 47,
+            r.scaler.vertical.stride <= 47,
             "{} rows buffered",
-            r.vertical.stride
+            r.scaler.vertical.stride
         );
     }
 }

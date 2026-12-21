@@ -28,21 +28,24 @@ btrimg::open("in.jpg")
 
 ## Results
 
-One 24 MP photo at a time, on an Intel i5-1135G7 (4 cores, 8 threads). `image`
-means `image` 0.25.10 + `fast_image_resize` 6.2 + `jpeg-encoder` 0.7.1; sharp is
-0.35.6 with one thread. JPEG quality is 80. Times are medians.
+24 MP photos on an Intel i5-1135G7 laptop (4 cores, 8 threads). `image` means
+`image` 0.25.10 + `fast_image_resize` 6.2 + `jpeg-encoder` 0.7.1; sharp is
+0.35.6 with one thread per image. JPEG quality is 80. Times are medians.
 
 | Task | btrimg | `image` | sharp |
 |---|---|---|---|
-| JPEG to JPEG, 800x533 | 150 ms, 6 MB | 146 ms, 84 MB | 123 ms, 101 MB |
-| JPEG to JPEG, 3000x2000 | 220 ms, 6 MB | 232 ms, 125 MB | 209 ms, 142 MB |
+| JPEG to JPEG, 800x533 | 87 ms, 7 MB | 118 ms, 84 MB | 76 ms, 99 MB |
+| JPEG to JPEG, 3000x2000 | 139 ms, 6 MB | 205 ms, 125 MB | 160 ms, 240 MB |
+| Progressive JPEG to JPEG, 800x533 | 313 ms, 76 MB | 344 ms, 153 MB | 246 ms, 186 MB |
 | PNG to PNG, 800x533 | 305 ms, 5 MB | 269 ms, 84 MB | 297 ms, 141 MB |
-| JPEG to JPEG, 800x533, 8 at once | 17.4 img/s, 17 MB | 19.2 img/s, 641 MB | 26.0 img/s, 399 MB |
+| JPEG to JPEG, 800x533, 8 at once | 53 img/s, 23 MB | 36 img/s, 641 MB | 61 img/s, 240 MB |
 
-Memory is the peak for the whole process. About 70 MB of sharp's figure is Node
-itself.
+The JPEG has its colour stored at half size (4:2:0), as phones and most
+software do. Photos without that gain less. Memory is the peak for the whole
+process; about 70 MB of sharp's figure is Node itself.
 
-Run them yourself with the programs in `bench/`; usage is at the top of each file.
+Run them yourself with the programs in `bench/`; usage is at the top of each
+file. Laptops slow down when hot, so pause between runs.
 
 ## When it needs more memory
 
@@ -51,7 +54,8 @@ are for 24 MP:
 
 | Case | Memory |
 |---|---|
-| Progressive JPEG, or JPEG with one scan per colour | 140 MB (275 MB without chroma subsampling) |
+| Progressive JPEG, when resized | 70 MB (140 MB if colour is stored at full size) |
+| Progressive JPEG at full size, or JPEG with one scan per colour | double that |
 | Interlaced PNG | 70 MB |
 | Photo stored rotated, when resized | the size of the output |
 | Photo stored rotated, at full size | 70 MB |
@@ -63,7 +67,8 @@ are for 24 MP:
 - Metadata and colour profiles are dropped, so wide-gamut photos (such as
   Display P3 from recent phones) look slightly dull.
 - PNG output is always 8 bits per channel and never uses a palette.
-- SIMD is x86-64 AVX2 only so far. Other CPUs use slower portable code.
+- Fast code exists for x86-64 with AVX2 and for 64-bit ARM. The ARM version is
+  tested but has not been benchmarked. Other CPUs use slower portable code.
 - One thread per image. Run several pipelines at once to use more cores.
 
 ## Fuzzing
