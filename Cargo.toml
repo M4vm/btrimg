@@ -1,0 +1,25 @@
+[package]
+name = "btrimg"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.88"
+description = "Row-by-row image processing with low, predictable memory use"
+license = "MIT"
+keywords = ["image", "resize", "jpeg", "streaming", "thumbnail"]
+categories = ["multimedia::images"]
+
+[dependencies]
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+zune-core = "0.5.4"
+zune-jpeg = "0.5.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Optimised decoders keep debug test runs short.
+[profile.dev.package."*"]
+opt-level = 2
+
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"

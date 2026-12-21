@@ -1,0 +1,18 @@
+[package]
+name = "btrimg-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+btrimg = { path = ".." }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+fast_image_resize = "6.2"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+zune-jpeg = "0.5.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
