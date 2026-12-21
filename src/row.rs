@@ -7,6 +7,9 @@ pub(crate) enum PixelFormat {
     LumaA,
     Rgb,
     Rgba,
+    /// Stored the way JPEG files do it, where 255 means no ink. Only used on the
+    /// way to RGB.
+    Cmyk,
     /// Full-range JPEG YCbCr. Resizing is linear, so JPEG to JPEG can stay in
     /// this space and skip two colour conversions.
     YCbCr,
@@ -20,7 +23,7 @@ impl PixelFormat {
             PixelFormat::Luma => 1,
             PixelFormat::LumaA => 2,
             PixelFormat::Rgb | PixelFormat::YCbCr | PixelFormat::YCbCrRepeated => 3,
-            PixelFormat::Rgba => 4,
+            PixelFormat::Rgba | PixelFormat::Cmyk => 4,
         }
     }
 

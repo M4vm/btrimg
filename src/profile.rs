@@ -1,7 +1,7 @@
 //! Colour profiles, which say what the stored colours look like.
 //!
-//! Pixels are never converted, so the output needs the same profile as the
-//! input. They are optional: a broken one is dropped rather than an error.
+//! Unless the pixels are converted (see [`crate::srgb`]), the output needs the
+//! same profile as the input. They are optional: a broken one is dropped rather than an error.
 
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
@@ -9,7 +9,7 @@ use crate::row::PixelFormat;
 
 /// Larger profiles are dropped. Those for photos are mostly under 4 KB, and a
 /// small PNG chunk could otherwise expand enormously.
-const MAX_LEN: usize = 4 << 20;
+pub(crate) const MAX_LEN: usize = 4 << 20;
 
 /// Whether `profile` is sound and describes the kind of pixels in `format`.
 /// CMYK profiles, for one, stop applying once the pixels are RGB.

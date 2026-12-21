@@ -147,6 +147,22 @@ impl<T: BufRead + Seek> JpegSource<T> {
         self.orientation
     }
 
+    /// Whether the colours are stored as ink.
+    pub(crate) fn is_cmyk(&self) -> bool {
+        matches!(
+            self.decoder.input_colorspace(),
+            Some(ColorSpace::CMYK | ColorSpace::YCCK)
+        )
+    }
+
+    /// Hands out ink instead of a rough conversion to RGB. Only for such files.
+    pub(crate) fn keep_cmyk(&mut self) {
+        let options = self.decoder.options();
+        self.decoder
+            .set_options(options.jpeg_set_out_colorspace(ColorSpace::CMYK));
+        self.info.format = PixelFormat::Cmyk;
+    }
+
     /// The colour profile. Not checked.
     pub(crate) fn profile(&self) -> Option<Vec<u8>> {
         self.decoder.icc_profile()

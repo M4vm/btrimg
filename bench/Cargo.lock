@@ -27,6 +27,7 @@ dependencies = [
  "flate2",
  "jpeg-encoder",
  "memchr",
+ "moxcms",
  "png",
  "zune-core",
  "zune-jpeg",

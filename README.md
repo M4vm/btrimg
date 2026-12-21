@@ -42,7 +42,8 @@ btrimg::open("in.jpg").save_many([
 - Turns photos upright from their EXIF orientation
 - Handles transparency correctly, with a background colour for JPEG output
 - Keeps colour profiles, so wide-gamut photos (such as Display P3 from recent
-  phones) look right
+  phones) look right, or converts the colours to sRGB with `to_srgb(true)`,
+  including CMYK photos from print
 - Refuses images over a pixel or memory limit before decoding them. By default
   that is 268 megapixels or 512 MiB; change it with `max_pixels` and `max_memory`.
 
@@ -84,6 +85,7 @@ are for 24 MP:
 | The same, resized to over about 30% of the width | 76 MB (150 MB if colour is stored at full size) |
 | The same, not resized | 140 MB (double if colour is stored at full size) |
 | Interlaced PNG | 70 MB |
+| Converting to sRGB | 8 MB, by estimate |
 | Several sizes at once | all but the largest output |
 | Photo stored rotated, when resized | the size of the output |
 | Photo stored rotated, at full size | 70 MB |
@@ -92,8 +94,9 @@ are for 24 MP:
 
 ## Known limits
 
-- Colours are never converted, only labelled with the original profile. Profiles
-  that do not match the output, such as CMYK ones, or are over 4 MB are dropped.
+- Without `to_srgb`, CMYK photos are converted by a simple formula that ignores
+  their profile, so the colours can be well off.
+- Profiles that do not match the output or are over 4 MB are dropped.
 - Other metadata is dropped, including the PNG chunks that describe colour
   without a profile (`gAMA`, `cHRM`, `cICP`).
 - PNG output is always 8 bits per channel and never uses a palette.
