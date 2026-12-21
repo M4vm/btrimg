@@ -6,11 +6,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[non_exhaustive]
 pub enum Error {
     Io(std::io::Error),
-    /// The input is damaged, truncated or not a supported JPEG.
+    /// The input is damaged, truncated or in an unsupported format.
     Decode(String),
     Encode(String),
-    /// A requested size or quality is out of range.
+    /// A requested size, crop or quality is out of range.
     InvalidArgument(String),
+    /// The image is over the pixel or memory limit.
+    LimitExceeded(String),
 }
 
 impl fmt::Display for Error {
@@ -20,6 +22,7 @@ impl fmt::Display for Error {
             Error::Decode(m) => write!(f, "could not decode image: {m}"),
             Error::Encode(m) => write!(f, "could not encode image: {m}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+            Error::LimitExceeded(m) => write!(f, "limit exceeded: {m}"),
         }
     }
 }

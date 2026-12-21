@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+use crate::limits::Budget;
 use crate::row::{ImageInfo, RowSource};
 use crate::Result;
 
@@ -29,6 +30,30 @@ fn lanczos3(x: f64) -> f64 {
     LOBES * p.sin() * (p / LOBES).sin() / (p * p)
 }
 
+/// A stretch of source samples, which need not start on a whole one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Window {
+    pub start: f64,
+    pub len: f64,
+}
+
+impl Window {
+    pub(crate) fn whole(len: usize) -> Self {
+        Self {
+            start: 0.0,
+            len: len as f64,
+        }
+    }
+
+    /// Upper bound on the weights needed per output sample.
+    fn max_taps(self, src: usize, dst: usize) -> usize {
+        let support = LOBES * (self.len / dst as f64).max(1.0);
+        ((2.0 * support).ceil() as usize + 2)
+            .min(src)
+            .next_multiple_of(TAP_ALIGN)
+    }
+}
+
 /// Fixed-point filter weights for every output position along one axis.
 struct Weights {
     starts: Vec<usize>,
@@ -39,14 +64,15 @@ struct Weights {
 }
 
 impl Weights {
-    fn new(src: usize, dst: usize, align: usize, max_bits: u32) -> Self {
-        let scale = src as f64 / dst as f64;
+    /// Maps `window`, a part of the `src` samples, onto `dst` samples.
+    fn new(src: usize, window: Window, dst: usize, align: usize, max_bits: u32) -> Self {
+        let scale = window.len / dst as f64;
         let filter_scale = scale.max(1.0);
         let support = LOBES * filter_scale;
 
         let windows: Vec<(usize, Vec<f64>)> = (0..dst)
             .map(|i| {
-                let centre = (i as f64 + 0.5) * scale;
+                let centre = window.start + (i as f64 + 0.5) * scale;
                 let start = (centre - support).floor().max(0.0) as usize;
                 let end = ((centre + support).ceil() as usize).min(src);
                 let mut w: Vec<f64> = (start..end)
@@ -113,19 +139,32 @@ pub(crate) struct Resize<S> {
 }
 
 impl<S: RowSource> Resize<S> {
-    /// `width` and `height` must not be zero.
-    pub(crate) fn new(source: S, width: usize, height: usize) -> Self {
+    /// Scales the given part of the source to `width` by `height`, neither of
+    /// which may be zero. The windows must lie inside the source.
+    pub(crate) fn new(
+        source: S,
+        (columns, lines): (Window, Window),
+        width: usize,
+        height: usize,
+        budget: &mut Budget,
+    ) -> Result<Self> {
         let src = source.info();
         let channels = src.format.channels();
+        let x_taps = columns.max_taps(src.width, width);
+        let y_taps = lines.max_taps(src.height, height);
+        // Two bytes per ring sample, and ten per weight while building them.
+        budget.claim(&[width, channels, y_taps, 2])?;
+        budget.claim(&[width, x_taps, 10])?;
+        budget.claim(&[height, y_taps, 10])?;
         // The caps keep both passes inside i32 for any overshoot Lanczos makes.
-        let horizontal = Weights::new(src.width, width, TAP_ALIGN, 21);
-        let vertical = Weights::new(src.height, height, 1, 15);
+        let horizontal = Weights::new(src.width, columns, width, TAP_ALIGN, 21);
+        let vertical = Weights::new(src.height, lines, height, 1, 15);
         let info = ImageInfo {
             width,
             height,
             format: src.format,
         };
-        Self {
+        Ok(Self {
             source,
             info,
             src_height: src.height,
@@ -137,7 +176,7 @@ impl<S: RowSource> Resize<S> {
             rows_read: 0,
             rows_written: 0,
             out: vec![0; info.row_len()],
-        }
+        })
     }
 
     fn read_row(&mut self) -> Result<()> {
@@ -162,7 +201,13 @@ impl<S: RowSource> RowSource for Resize<S> {
         let start = self.vertical.starts[y];
         let end = (start + self.vertical.stride).min(self.src_height);
         while self.rows_read < end {
-            self.read_row()?;
+            if self.rows_read < start {
+                // Above the window: no output row needs it.
+                self.source.next_row()?;
+                self.rows_read += 1;
+            } else {
+                self.read_row()?;
+            }
         }
         vertical_pass(
             &self.ring,
@@ -178,11 +223,18 @@ impl<S: RowSource> RowSource for Resize<S> {
 
 fn horizontal_pass(padded: &[u8], channels: usize, weights: &Weights, out: &mut [i16]) {
     #[cfg(target_arch = "x86_64")]
-    if channels == 3 && std::arch::is_x86_feature_detected!("avx2") {
+    if channels >= 3 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support was just checked.
-        return unsafe { avx2::horizontal_rgb(padded, weights, out) };
+        return unsafe {
+            match channels {
+                3 => avx2::horizontal::<3>(padded, weights, out),
+                _ => avx2::horizontal::<4>(padded, weights, out),
+            }
+        };
     }
     match channels {
+        4 => horizontal_scalar::<4>(padded, weights, out),
+        2 => horizontal_scalar::<2>(padded, weights, out),
         3 => horizontal_scalar::<3>(padded, weights, out),
         _ => horizontal_scalar::<1>(padded, weights, out),
     }
@@ -309,15 +361,23 @@ mod avx2 {
         vertical_generic(ring, rows, coeffs, bits, out, whole);
     }
 
-    /// Filters four RGB pixels per step, all three channels at once.
+    /// Filters four RGB or RGBA pixels per step, all channels at once.
     #[target_feature(enable = "avx2")]
-    pub(super) fn horizontal_rgb(padded: &[u8], weights: &Weights, out: &mut [i16]) {
+    pub(super) fn horizontal<const CH: usize>(padded: &[u8], weights: &Weights, out: &mut [i16]) {
+        const { assert!(CH == 3 || CH == 4) };
         // Pixels 0,1 go to the low lane and 2,3 to the high lane, widened to
-        // i16 and paired per channel: r0 r1 g0 g1 b0 b1 - -.
-        let pixel_order = _mm256_setr_epi8(
-            0, -1, 3, -1, 1, -1, 4, -1, 2, -1, 5, -1, -1, -1, -1, -1, //
-            6, -1, 9, -1, 7, -1, 10, -1, 8, -1, 11, -1, -1, -1, -1, -1,
-        );
+        // i16 and paired per channel: r0 r1 g0 g1 b0 b1 a0 a1.
+        let pixel_order = if CH == 3 {
+            _mm256_setr_epi8(
+                0, -1, 3, -1, 1, -1, 4, -1, 2, -1, 5, -1, -1, -1, -1, -1, //
+                6, -1, 9, -1, 7, -1, 10, -1, 8, -1, 11, -1, -1, -1, -1, -1,
+            )
+        } else {
+            _mm256_setr_epi8(
+                0, -1, 4, -1, 1, -1, 5, -1, 2, -1, 6, -1, 3, -1, 7, -1, //
+                8, -1, 12, -1, 9, -1, 13, -1, 10, -1, 14, -1, 11, -1, 15, -1,
+            )
+        };
         // Weights 0,1 fill the low lane and 2,3 the high lane.
         let weight_order = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
         let shift = weights.bits - MID_BITS;
@@ -325,17 +385,21 @@ mod avx2 {
         let shift = _mm_cvtsi32_si128(shift as i32);
 
         let rows = weights.coeffs.chunks_exact(weights.stride);
-        for ((&start, coeffs), out) in weights.starts.iter().zip(rows).zip(out.chunks_exact_mut(3))
+        for ((&start, coeffs), out) in weights
+            .starts
+            .iter()
+            .zip(rows)
+            .zip(out.chunks_exact_mut(CH))
         {
-            let pixels = &padded[start * 3..][..weights.stride * 3 + LOAD_SLACK];
+            let pixels = &padded[start * CH..][..weights.stride * CH + LOAD_SLACK];
             let mut sum = _mm256_setzero_si256();
             for (i, c) in coeffs.chunks_exact(4).enumerate() {
-                // SAFETY: the load covers bytes 12i..12i+16. `i` is below
-                // stride / 4, so it ends within stride * 3 + LOAD_SLACK, the
+                // SAFETY: the load covers 16 bytes from 4 * CH * i. `i` is below
+                // stride / 4, so it ends within stride * CH + LOAD_SLACK, the
                 // length of `pixels`. `c` holds exactly 8 bytes.
                 let (p, c) = unsafe {
                     (
-                        _mm_loadu_si128(pixels.as_ptr().add(i * 12).cast()),
+                        _mm_loadu_si128(pixels.as_ptr().add(i * 4 * CH).cast()),
                         _mm_loadl_epi64(c.as_ptr().cast()),
                     )
                 };
@@ -352,6 +416,9 @@ mod avx2 {
             out[0] = _mm_extract_epi16::<0>(sum) as i16;
             out[1] = _mm_extract_epi16::<1>(sum) as i16;
             out[2] = _mm_extract_epi16::<2>(sum) as i16;
+            if CH == 4 {
+                out[3] = _mm_extract_epi16::<3>(sum) as i16;
+            }
         }
     }
 }
@@ -359,23 +426,15 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::row::PixelFormat;
+    use crate::limits::Limits;
+    use crate::row::{PixelFormat, Pixels};
 
-    struct Pixels {
-        info: ImageInfo,
-        data: Vec<u8>,
-        y: usize,
-    }
-
-    impl RowSource for Pixels {
-        fn info(&self) -> ImageInfo {
-            self.info
-        }
-        fn next_row(&mut self) -> Result<&[u8]> {
-            let len = self.info.row_len();
-            self.y += 1;
-            Ok(&self.data[(self.y - 1) * len..][..len])
-        }
+    fn resize(src: Pixels, w: usize, h: usize) -> Resize<Pixels> {
+        let whole = (
+            Window::whole(src.info.width),
+            Window::whole(src.info.height),
+        );
+        Resize::new(src, whole, w, h, &mut Budget::new(Limits::default())).unwrap()
     }
 
     fn pixels(width: usize, height: usize, format: PixelFormat, f: impl Fn(usize) -> u8) -> Pixels {
@@ -389,7 +448,7 @@ mod tests {
     }
 
     fn run(src: Pixels, w: usize, h: usize) -> Vec<u8> {
-        let mut r = Resize::new(src, w, h);
+        let mut r = resize(src, w, h);
         (0..h)
             .flat_map(|_| r.next_row().unwrap().to_vec())
             .collect()
@@ -437,7 +496,12 @@ mod tests {
 
     #[test]
     fn matches_float_reference() {
-        for format in [PixelFormat::Rgb, PixelFormat::Luma] {
+        for format in [
+            PixelFormat::Rgb,
+            PixelFormat::Luma,
+            PixelFormat::LumaA,
+            PixelFormat::Rgba,
+        ] {
             for (sw, sh, w, h) in [
                 (64, 48, 9, 7),
                 (37, 53, 37, 20),
@@ -505,14 +569,23 @@ mod tests {
             (50, 333),
             (4000, 7),
         ] {
-            let weights = Weights::new(sw, w, TAP_ALIGN, 21);
-            let mut padded: Vec<u8> = (0..sw * 3).map(noise).collect();
-            padded.resize((sw + weights.stride) * 3 + LOAD_SLACK, 0);
-            let (mut a, mut b) = (vec![0; w * 3], vec![0; w * 3]);
-            horizontal_scalar::<3>(&padded, &weights, &mut a);
-            // SAFETY: AVX2 support was checked above.
-            unsafe { avx2::horizontal_rgb(&padded, &weights, &mut b) };
-            assert_eq!(a, b, "{sw} -> {w}");
+            let weights = Weights::new(sw, Window::whole(sw), w, TAP_ALIGN, 21);
+            for ch in [3, 4] {
+                let mut padded: Vec<u8> = (0..sw * ch).map(noise).collect();
+                padded.resize((sw + weights.stride) * ch + LOAD_SLACK, 0);
+                let (mut a, mut b) = (vec![0; w * ch], vec![0; w * ch]);
+                // SAFETY: AVX2 support was checked above.
+                unsafe {
+                    if ch == 3 {
+                        horizontal_scalar::<3>(&padded, &weights, &mut a);
+                        avx2::horizontal::<3>(&padded, &weights, &mut b);
+                    } else {
+                        horizontal_scalar::<4>(&padded, &weights, &mut a);
+                        avx2::horizontal::<4>(&padded, &weights, &mut b);
+                    }
+                }
+                assert_eq!(a, b, "{sw} -> {w}, {ch} channels");
+            }
         }
     }
 
@@ -529,7 +602,7 @@ mod tests {
             (30, 47, 33),
             (2, 3, 48),
         ] {
-            let weights = Weights::new(sh, h, 1, 15);
+            let weights = Weights::new(sh, Window::whole(sh), h, 1, 15);
             // More than the 255 << MID_BITS that a real row reaches.
             let ring: Vec<i16> = (0..len * weights.stride)
                 .map(|i| i16::from(noise(i)) * 80 - 2000)
@@ -546,8 +619,32 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_pixel_window_picks_those_pixels() {
+        // Same size, offset by whole pixels: the filter is then exact.
+        let src = pixels(40, 30, PixelFormat::Rgb, noise);
+        let expected: Vec<u8> = (12..17)
+            .flat_map(|y| src.data[(y * 40 + 7) * 3..(y * 40 + 18) * 3].to_vec())
+            .collect();
+        let window = (
+            Window {
+                start: 7.0,
+                len: 11.0,
+            },
+            Window {
+                start: 12.0,
+                len: 5.0,
+            },
+        );
+        let mut r = Resize::new(src, window, 11, 5, &mut Budget::new(Limits::default())).unwrap();
+        let got: Vec<u8> = (0..5)
+            .flat_map(|_| r.next_row().unwrap().to_vec())
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
     fn ring_only_holds_the_filter_window() {
-        let r = Resize::new(pixels(60, 4000, PixelFormat::Luma, |_| 0), 8, 533);
+        let r = resize(pixels(60, 4000, PixelFormat::Luma, |_| 0), 8, 533);
         assert!(
             r.vertical.stride <= 47,
             "{} rows buffered",

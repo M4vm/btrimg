@@ -1,0 +1,29 @@
+//! The last bytes choose the operations; the rest is the image file.
+#![no_main]
+
+use btrimg::Fit;
+use libfuzzer_sys::fuzz_target;
+
+fuzz_target!(|data: &[u8]| {
+    let Some((image, ops)) = data.split_last_chunk::<8>() else {
+        return;
+    };
+    let [flags, w, h, x, y, cw, ch, quality] = *ops;
+    let mut p = btrimg::from_bytes(image)
+        .max_pixels(1 << 20)
+        .max_memory(16 << 20);
+    if flags & 1 != 0 {
+        p = p.crop(x.into(), y.into(), cw.into(), ch.into());
+    }
+    if flags & 2 != 0 {
+        let fit = [Fit::Inside, Fit::Cover, Fit::Fill][usize::from(flags >> 6) % 3];
+        p = p.resize(w.into(), h.into(), fit);
+    }
+    p = match flags >> 2 & 3 {
+        0 => p.png(),
+        1 => p.jpeg(quality),
+        _ => p,
+    };
+    p = p.auto_orient(flags & 16 == 0);
+    let _ = p.to_bytes();
+});

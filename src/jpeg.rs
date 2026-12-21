@@ -5,8 +5,10 @@ use jpeg_encoder::{ChromaSubsamplingMethod, Encoder, EncodingError, ImageBuffer,
 use zune_core::bytestream::ZByteReaderTrait;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
-use zune_jpeg::{JpegDecoder, ScanlineReadStatus};
+use zune_jpeg::{JpegDecoder, SampleRatios, ScanlineReadStatus};
 
+use crate::limits::Budget;
+use crate::orient::Orientation;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Error, Result};
 
@@ -17,6 +19,7 @@ const STRIP_ROWS: usize = 16;
 pub(crate) struct JpegSource<T: ZByteReaderTrait> {
     decoder: JpegDecoder<T>,
     info: ImageInfo,
+    orientation: Orientation,
     strip: Vec<u8>,
     strip_rows: usize,
     strip_pos: usize,
@@ -27,35 +30,97 @@ fn decode_error(e: impl std::fmt::Debug) -> Error {
 }
 
 impl<T: ZByteReaderTrait> JpegSource<T> {
-    pub(crate) fn new(reader: T) -> Result<Self> {
-        let options = DecoderOptions::default();
+    /// Colour images come out as YCbCr when `keep_ycbcr` is set and the file
+    /// allows it, otherwise as RGB.
+    pub(crate) fn new(reader: T, keep_ycbcr: bool, budget: &mut Budget) -> Result<Self> {
+        // Size is checked below, against our own limits.
+        let options = DecoderOptions::default()
+            .set_max_width(65535)
+            .set_max_height(65535);
         let mut decoder = JpegDecoder::new_with_options(reader, options);
         decoder.decode_headers().map_err(decode_error)?;
         let (format, out) = match decoder.input_colorspace() {
             Some(ColorSpace::Luma) => (PixelFormat::Luma, ColorSpace::Luma),
-            Some(ColorSpace::YCbCr) => (PixelFormat::YCbCr, ColorSpace::YCbCr),
+            Some(ColorSpace::YCbCr) if keep_ycbcr => (PixelFormat::YCbCr, ColorSpace::YCbCr),
             _ => (PixelFormat::Rgb, ColorSpace::RGB),
         };
         decoder.set_options(options.jpeg_set_out_colorspace(out));
-        let (width, height) = decoder
-            .dimensions()
-            .ok_or_else(|| Error::Decode("missing dimensions".into()))?;
-        if width == 0 || height == 0 {
-            return Err(Error::Decode("image has a zero dimension".into()));
-        }
+        let header = decoder
+            .info()
+            .ok_or_else(|| Error::Decode("missing header".into()))?;
+        let (width, height) = (usize::from(header.width), usize::from(header.height));
+        budget.check_size(width, height)?;
         let info = ImageInfo {
             width,
             height,
             format,
         };
+
+        let components = usize::from(header.components);
+        // Our strip plus the decoder's own few rows of samples.
+        budget.claim(&[width + 16, components.max(3), STRIP_ROWS, 4])?;
+        if !header.sof.is_sequential_dct() || !is_interleaved(&mut decoder, components) {
+            // Every 16-bit coefficient is kept, in two buffers. Half-samples
+            // per pixel: luma 2, chroma less when subsampled.
+            let half_samples = match (components, header.sample_ratio) {
+                (3, SampleRatios::HV) => 3,
+                (3, SampleRatios::H | SampleRatios::V) => 4,
+                _ => components * 2,
+            };
+            budget.claim(&[
+                width.next_multiple_of(16),
+                height.next_multiple_of(16),
+                half_samples,
+                2,
+            ])?;
+        }
+        let orientation = decoder
+            .exif()
+            .map_or(Orientation::default(), |e| Orientation::from_exif(e));
         Ok(Self {
             decoder,
             info,
+            orientation,
             strip: vec![0; info.row_len() * STRIP_ROWS],
             strip_rows: 0,
             strip_pos: 0,
         })
     }
+
+    pub(crate) fn orientation(&self) -> Orientation {
+        self.orientation
+    }
+}
+
+/// Whether the first scan holds every component. If not, the decoder has to
+/// buffer the whole image, as it does for progressive files. It does not
+/// expose this, so the scan header just before its position is read again.
+fn is_interleaved<T: ZByteReaderTrait>(decoder: &mut JpegDecoder<T>, components: usize) -> bool {
+    let reader = decoder.inner_reader();
+    let Ok(end) = reader.position() else {
+        return false;
+    };
+    let mut found = false;
+    // Shortest first: a real short header cannot then pass for a longer one
+    // made up from the bytes in front of it.
+    for n in 1..=components {
+        let len = 8 + 2 * n;
+        let mut header = [0u8; 16];
+        let Some(start) = end.checked_sub(len as u64) else {
+            break;
+        };
+        if len > header.len()
+            || reader.set_position(start as usize).is_err()
+            || reader.read_exact_bytes(&mut header[..len]).is_err()
+        {
+            break;
+        }
+        if header[..5] == [0xFF, 0xDA, 0, (len - 2) as u8, n as u8] {
+            found = n == components;
+            break;
+        }
+    }
+    reader.set_position(end as usize).is_ok() && found
 }
 
 impl<T: ZByteReaderTrait> RowSource for JpegSource<T> {
@@ -105,7 +170,7 @@ impl<S: RowSource> ImageBuffer for &PullBuffer<S> {
     fn get_jpeg_color_type(&self) -> JpegColorType {
         match self.format {
             PixelFormat::Luma => JpegColorType::Luma,
-            PixelFormat::Rgb | PixelFormat::YCbCr => JpegColorType::Ycbcr,
+            _ => JpegColorType::Ycbcr,
         }
     }
 
@@ -141,7 +206,7 @@ impl<S: RowSource> ImageBuffer for &PullBuffer<S> {
                 let n = usize::from(self.width);
                 split_channels(&state.row, [grow(a, n), grow(b, n), grow(c, n)]);
             }
-            PixelFormat::Rgb => {
+            _ => {
                 for p in state.row.chunks_exact(3) {
                     let (y, cb, cr) = jpeg_encoder::rgb_to_ycbcr(p[0], p[1], p[2]);
                     a.push(y);
@@ -182,8 +247,10 @@ fn split_channels(row: &[u8], planes: [&mut [u8]; 3]) {
     split(row, planes);
 }
 
+/// `source` must not have alpha.
 pub(crate) fn encode<S: RowSource, W: Write>(source: S, quality: u8, writer: W) -> Result<()> {
     let info = source.info();
+    debug_assert!(!info.format.has_alpha());
     let side = |n: usize| {
         u16::try_from(n)
             .map_err(|_| Error::InvalidArgument(format!("{n} px is too large for JPEG")))

@@ -1,0 +1,24 @@
+[package]
+name = "btrimg-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+btrimg = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "pipeline"
+path = "fuzz_targets/pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

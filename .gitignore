@@ -1,3 +1,5 @@
 target/
 /bench/data/
 node_modules/
+/fuzz/corpus/
+/fuzz/artifacts/

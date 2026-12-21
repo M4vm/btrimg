@@ -4,7 +4,9 @@ use crate::Result;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PixelFormat {
     Luma,
+    LumaA,
     Rgb,
+    Rgba,
     /// Full-range JPEG YCbCr. Resizing is linear, so JPEG to JPEG can stay in
     /// this space and skip two colour conversions.
     YCbCr,
@@ -14,8 +16,14 @@ impl PixelFormat {
     pub(crate) fn channels(self) -> usize {
         match self {
             PixelFormat::Luma => 1,
+            PixelFormat::LumaA => 2,
             PixelFormat::Rgb | PixelFormat::YCbCr => 3,
+            PixelFormat::Rgba => 4,
         }
+    }
+
+    pub(crate) fn has_alpha(self) -> bool {
+        matches!(self, PixelFormat::LumaA | PixelFormat::Rgba)
     }
 }
 
@@ -48,5 +56,25 @@ impl<S: RowSource + ?Sized> RowSource for Box<S> {
 
     fn next_row(&mut self) -> Result<&[u8]> {
         (**self).next_row()
+    }
+}
+
+/// An image held in memory, for tests.
+#[cfg(test)]
+pub(crate) struct Pixels {
+    pub info: ImageInfo,
+    pub data: Vec<u8>,
+    pub y: usize,
+}
+
+#[cfg(test)]
+impl RowSource for Pixels {
+    fn info(&self) -> ImageInfo {
+        self.info
+    }
+    fn next_row(&mut self) -> Result<&[u8]> {
+        let len = self.info.row_len();
+        self.y += 1;
+        Ok(&self.data[(self.y - 1) * len..][..len])
     }
 }
