@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 btrimg = { path = ".." }
-image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 fast_image_resize = "6.2"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 zune-jpeg = "0.5.17"

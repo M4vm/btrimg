@@ -13,29 +13,53 @@
 //! # Ok::<(), btrimg::Error>(())
 //! ```
 //!
-//! This is an early proof of concept: JPEG in, JPEG out, Lanczos3 resize.
-//! EXIF orientation is not applied, and metadata and colour profiles are
-//! dropped. Progressive JPEGs work, but the decoder must hold the coefficients
-//! for the whole image, so they use much more memory.
+//! It reads and writes JPEG and PNG, and can crop, resize with a Lanczos3
+//! filter, and turn photos upright from their EXIF orientation.
+//!
+//! # Memory
+//!
+//! Most work needs only a few dozen rows. These cases need the whole image, or
+//! the whole *output* for the last one, and count towards
+//! [`Pipeline::max_memory`]:
+//!
+//! - progressive and non-interleaved JPEG input
+//! - interlaced PNG input
+//! - photos stored rotated or upside down
+//!
+//! # Not supported yet
+//!
+//! Metadata and colour profiles are dropped, so images in wide-gamut spaces
+//! such as Display P3 look slightly dull. PNG output is always 8 bits per
+//! channel without a palette. Only the first frame of an animated PNG is used.
 
+mod alpha;
+mod crop;
 mod error;
 mod jpeg;
+mod limits;
+mod orient;
+mod png;
 mod reader;
 mod resize;
 mod row;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zune_core::bytestream::ZCursor;
 
+use alpha::{Flatten, Premultiply, Unpremultiply};
+use crop::{Crop, Rect};
 pub use error::{Error, Result};
 use jpeg::JpegSource;
+use limits::{Budget, Limits};
+use orient::{Orient, Orientation};
+use png::PngSource;
 use reader::SeekBuffer;
-use resize::Resize;
-use row::RowSource;
+use resize::{Resize, Window};
+use row::{PixelFormat, RowSource};
 
 /// How [`Pipeline::resize`] treats the requested box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +67,9 @@ use row::RowSource;
 pub enum Fit {
     /// Keep the aspect ratio and fit within the box, enlarging if needed.
     Inside,
+    /// Keep the aspect ratio, fill the box and trim what sticks out equally on
+    /// both sides.
+    Cover,
     /// Stretch to exactly the requested size.
     Fill,
 }
@@ -52,31 +79,57 @@ enum Input {
     Bytes(Vec<u8>),
 }
 
-/// Start from a JPEG file. It is opened when the output is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Jpeg,
+    Png,
+}
+
+/// Start from a JPEG or PNG file. It is opened when the output is written.
 pub fn open(path: impl AsRef<Path>) -> Pipeline {
     Pipeline::new(Input::Path(path.as_ref().to_owned()))
 }
 
-/// Start from an encoded JPEG in memory.
+/// Start from an encoded JPEG or PNG in memory.
 pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Pipeline {
     Pipeline::new(Input::Bytes(bytes.into()))
 }
 
 /// Steps to run once an output method is called.
+///
+/// The steps always run in the same order, however they are called: turn
+/// upright, crop, resize, encode.
 #[must_use = "nothing happens until the pipeline is written out"]
 pub struct Pipeline {
     input: Input,
+    auto_orient: bool,
+    crop: Option<(u32, u32, u32, u32)>,
     resize: Option<(u32, u32, Fit)>,
+    background: [u8; 3],
+    format: Option<Format>,
     quality: u8,
+    limits: Limits,
 }
 
 impl Pipeline {
     fn new(input: Input) -> Self {
         Self {
             input,
+            auto_orient: true,
+            crop: None,
             resize: None,
+            background: [255; 3],
+            format: None,
             quality: 80,
+            limits: Limits::default(),
         }
+    }
+
+    /// Keep only a rectangle of the original, measured in pixels from the top
+    /// left of the upright picture. It must lie inside the image.
+    pub fn crop(mut self, x: u32, y: u32, width: u32, height: u32) -> Self {
+        self.crop = Some((x, y, width, height));
+        self
     }
 
     /// Resize with a Lanczos3 filter. A second call replaces the first.
@@ -85,9 +138,53 @@ impl Pipeline {
         self
     }
 
-    /// Set the output JPEG quality, from 1 to 100. The default is 80.
+    /// Whether to turn the picture upright from its EXIF orientation. On by
+    /// default. EXIF data is not copied to the output, so with this off a
+    /// rotated photo stays rotated.
+    pub fn auto_orient(mut self, on: bool) -> Self {
+        self.auto_orient = on;
+        self
+    }
+
+    /// The colour put behind transparent images when writing JPEG, as red,
+    /// green, blue. The default is white.
+    pub fn background(mut self, rgb: [u8; 3]) -> Self {
+        self.background = rgb;
+        self
+    }
+
+    /// Write JPEG with the given quality, from 1 to 100.
+    ///
+    /// Without a call to this or [`png`](Self::png), [`save`](Self::save) goes
+    /// by the file extension and everything else keeps the input format. JPEG
+    /// quality is then 80.
     pub fn jpeg(mut self, quality: u8) -> Self {
+        self.format = Some(Format::Jpeg);
         self.quality = quality;
+        self
+    }
+
+    /// Write PNG.
+    pub fn png(mut self) -> Self {
+        self.format = Some(Format::Png);
+        self
+    }
+
+    /// Refuse images with more pixels than this. The default is 2^28, or about
+    /// 268 megapixels.
+    pub fn max_pixels(mut self, pixels: u64) -> Self {
+        self.limits.max_pixels = pixels;
+        self
+    }
+
+    /// Refuse images that would need more working memory than this many bytes.
+    /// The default is 512 MiB.
+    ///
+    /// Checked before the image data is decoded. It covers every buffer that
+    /// grows with the image, but not the encoded input and output, or a few
+    /// hundred kilobytes of fixed overhead.
+    pub fn max_memory(mut self, bytes: u64) -> Self {
+        self.limits.max_memory = bytes;
         self
     }
 
@@ -95,9 +192,18 @@ impl Pipeline {
     ///
     /// The file is written under a temporary name and renamed at the end, so a
     /// failure never leaves a broken file or damages an existing one.
-    pub fn save(self, path: impl AsRef<Path>) -> Result<()> {
+    pub fn save(mut self, path: impl AsRef<Path>) -> Result<()> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = path.as_ref();
+        if self.format.is_none() {
+            self.format = match path.extension() {
+                Some(e) if e.eq_ignore_ascii_case("png") => Some(Format::Png),
+                Some(e) if e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") => {
+                    Some(Format::Jpeg)
+                }
+                _ => None,
+            };
+        }
         let mut name = path
             .file_name()
             .ok_or_else(|| Error::InvalidArgument("output path has no file name".into()))?
@@ -119,59 +225,187 @@ impl Pipeline {
         result
     }
 
-    /// Run the pipeline and return the encoded JPEG.
+    /// Run the pipeline and return the encoded image.
     pub fn to_bytes(self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         self.write_to(&mut out)?;
         Ok(out)
     }
 
-    /// Run the pipeline and write the encoded JPEG to `writer`.
+    /// Run the pipeline and write the encoded image to `writer`.
     ///
     /// Rows are written as they are finished, so `writer` may already have
     /// received part of the image when an error is returned.
-    pub fn write_to(self, mut writer: impl Write) -> Result<()> {
+    pub fn write_to(mut self, mut writer: impl Write) -> Result<()> {
         if !(1..=100).contains(&self.quality) {
             return Err(Error::InvalidArgument(
                 "JPEG quality must be 1 to 100".into(),
             ));
         }
-        let source: Box<dyn RowSource> = match self.input {
-            Input::Path(p) => Box::new(JpegSource::new(SeekBuffer::new(File::open(p)?))?),
-            Input::Bytes(b) => Box::new(JpegSource::new(ZCursor::new(b))?),
+        let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
+        let (source, format) = match input {
+            Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?))?,
+            Input::Bytes(b) => self.build(ZCursor::new(b))?,
         };
-        let info = source.info();
-        let size = match self.resize {
-            Some(target) => output_size((info.width, info.height), target)?,
-            None => (info.width, info.height),
-        };
-        if size == (info.width, info.height) {
-            jpeg::encode(source, self.quality, &mut writer)?;
-        } else {
-            jpeg::encode(
-                Resize::new(source, size.0, size.1),
-                self.quality,
-                &mut writer,
-            )?;
+        match format {
+            Format::Jpeg => jpeg::encode(source, self.quality, &mut writer)?,
+            Format::Png => png::encode(source, &mut writer)?,
         }
         Ok(writer.flush()?)
     }
+
+    /// Chains the stages up to, but not including, the encoder.
+    fn build<R: BufRead + Seek + 'static>(
+        &self,
+        mut input: R,
+    ) -> Result<(Box<dyn RowSource>, Format)> {
+        let mut budget = Budget::new(self.limits);
+        let from = sniff(&mut input)?;
+        let to = self.format.unwrap_or(from);
+        let mut source: Box<dyn RowSource>;
+        let mut orientation;
+        match from {
+            Format::Jpeg => {
+                let jpeg = JpegSource::new(input, to == Format::Jpeg, &mut budget)?;
+                orientation = jpeg.orientation();
+                source = Box::new(jpeg);
+            }
+            Format::Png => {
+                let png = PngSource::new(input, &mut budget)?;
+                orientation = png.orientation();
+                source = Box::new(png);
+            }
+        }
+        if !self.auto_orient {
+            orientation = Orientation::default();
+        }
+
+        // The crop and target sizes describe the upright picture. Turning it is
+        // cheapest at the end, so they are converted to the stored layout.
+        let stored = (source.info().width, source.info().height);
+        if let Some(crop) = self.crop {
+            let rect = orientation.to_stored(crop_rect(crop, orientation.swap(stored))?, stored);
+            source = Box::new(Crop::new(source, rect));
+        }
+        if to == Format::Jpeg && source.info().format.has_alpha() {
+            source = Box::new(Flatten::new(source, self.background));
+        }
+        if let Some((w, h, fit)) = self.resize {
+            let info = source.info();
+            let (w, h) = orientation.swap((w, h));
+            let plan = plan_resize((info.width, info.height), (w, h, fit))?;
+            if !plan.is_identity((info.width, info.height)) {
+                source = resize(source, plan, &mut budget)?;
+            }
+        }
+        if orientation != Orientation::default() {
+            source = Box::new(Orient::new(source, orientation, &mut budget)?);
+        }
+        debug_assert!(to == Format::Jpeg || source.info().format != PixelFormat::YCbCr);
+        Ok((source, to))
+    }
 }
 
-fn output_size((sw, sh): (usize, usize), (w, h, fit): (u32, u32, Fit)) -> Result<(usize, usize)> {
-    // Checked before any buffer is allocated.
+fn sniff<R: Read + Seek>(input: &mut R) -> Result<Format> {
+    let mut magic = Vec::new();
+    input.by_ref().take(8).read_to_end(&mut magic)?;
+    input.seek(SeekFrom::Start(0))?;
+    if magic.starts_with(&[0xFF, 0xD8]) {
+        Ok(Format::Jpeg)
+    } else if magic == *b"\x89PNG\r\n\x1a\n" {
+        Ok(Format::Png)
+    } else {
+        Err(Error::Decode("not a JPEG or PNG file".into()))
+    }
+}
+
+fn crop_rect((x, y, w, h): (u32, u32, u32, u32), (width, height): (usize, usize)) -> Result<Rect> {
+    let inside = |start: u32, len: u32, max: usize| {
+        len > 0 && u64::from(start) + u64::from(len) <= max as u64
+    };
+    if !inside(x, w, width) || !inside(y, h, height) {
+        return Err(Error::InvalidArgument(format!(
+            "a {w}x{h} crop at {x},{y} does not fit in a {width}x{height} image"
+        )));
+    }
+    Ok(Rect {
+        x: x as usize,
+        y: y as usize,
+        width: w as usize,
+        height: h as usize,
+    })
+}
+
+fn resize(
+    source: Box<dyn RowSource>,
+    plan: ResizePlan,
+    budget: &mut Budget,
+) -> Result<Box<dyn RowSource>> {
+    let ResizePlan {
+        windows,
+        width,
+        height,
+    } = plan;
+    Ok(if source.info().format.has_alpha() {
+        let resized = Resize::new(Premultiply::new(source), windows, width, height, budget)?;
+        Box::new(Unpremultiply::new(resized))
+    } else {
+        Box::new(Resize::new(source, windows, width, height, budget)?)
+    })
+}
+
+struct ResizePlan {
+    /// The columns and rows of the source to use.
+    windows: (Window, Window),
+    width: usize,
+    height: usize,
+}
+
+impl ResizePlan {
+    fn is_identity(&self, (sw, sh): (usize, usize)) -> bool {
+        // With `Cover` an equal size also means nothing is trimmed.
+        (self.width, self.height) == (sw, sh)
+    }
+}
+
+fn plan_resize((sw, sh): (usize, usize), (w, h, fit): (u32, u32, Fit)) -> Result<ResizePlan> {
     if w == 0 || h == 0 || w > 65535 || h > 65535 {
         return Err(Error::InvalidArgument(
             "output size must be 1 to 65535 px per side".into(),
         ));
     }
     let (w, h) = (w as usize, h as usize);
+    let (scale_x, scale_y) = (w as f64 / sw as f64, h as f64 / sh as f64);
+    let whole = (Window::whole(sw), Window::whole(sh));
     Ok(match fit {
-        Fit::Fill => (w, h),
+        Fit::Fill => ResizePlan {
+            windows: whole,
+            width: w,
+            height: h,
+        },
         Fit::Inside => {
-            let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64);
+            let scale = scale_x.min(scale_y);
             let side = |n: usize, max: usize| ((n as f64 * scale).round() as usize).clamp(1, max);
-            (side(sw, w), side(sh, h))
+            ResizePlan {
+                windows: whole,
+                width: side(sw, w),
+                height: side(sh, h),
+            }
+        }
+        Fit::Cover => {
+            let scale = scale_x.max(scale_y);
+            let middle = |n: usize, target: usize| {
+                let len = (target as f64 / scale).min(n as f64);
+                Window {
+                    start: (n as f64 - len) / 2.0,
+                    len,
+                }
+            };
+            ResizePlan {
+                windows: (middle(sw, w), middle(sh, h)),
+                width: w,
+                height: h,
+            }
         }
     })
 }
@@ -181,12 +415,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inside_keeps_the_aspect_ratio() {
-        let inside = |w, h| output_size((6000, 4000), (w, h, Fit::Inside)).unwrap();
-        assert_eq!(inside(800, 800), (800, 533));
-        assert_eq!(inside(800, 100), (150, 100));
-        assert_eq!(inside(1, 1), (1, 1));
-        assert!(output_size((10, 10), (0, 5, Fit::Fill)).is_err());
-        assert!(output_size((10, 10), (5, 70000, Fit::Fill)).is_err());
+    fn plans_each_fit() {
+        let plan = |w, h, fit| {
+            let p = plan_resize((6000, 4000), (w, h, fit)).unwrap();
+            let (x, y) = p.windows;
+            ((p.width, p.height), (x.start, x.len), (y.start, y.len))
+        };
+        let whole = ((0.0, 6000.0), (0.0, 4000.0));
+        assert_eq!(plan(800, 800, Fit::Inside), ((800, 533), whole.0, whole.1));
+        assert_eq!(plan(800, 100, Fit::Inside), ((150, 100), whole.0, whole.1));
+        assert_eq!(plan(1, 1, Fit::Inside), ((1, 1), whole.0, whole.1));
+        assert_eq!(plan(800, 800, Fit::Fill), ((800, 800), whole.0, whole.1));
+        assert_eq!(
+            plan(400, 400, Fit::Cover),
+            ((400, 400), (1000.0, 4000.0), whole.1)
+        );
+        assert_eq!(
+            plan(600, 100, Fit::Cover),
+            ((600, 100), whole.0, (1500.0, 1000.0))
+        );
+        assert!(plan_resize((10, 10), (0, 5, Fit::Fill)).is_err());
+        assert!(plan_resize((10, 10), (5, 70000, Fit::Fill)).is_err());
     }
 }

@@ -12,8 +12,9 @@ const hwm = () => Number(/VmHWM:\s+(\d+)/.exec(require('fs').readFileSync('/proc
   const cpu = process.cpuUsage();
   for (let i = 0; i < runs; i++) {
     const t = performance.now();
-    await sharp(input).resize(w, h, { fit: 'fill' })
-      .jpeg({ quality: q, chromaSubsampling: q >= 90 ? '4:4:4' : '4:2:0' }).toFile(output);
+    const s = sharp(input).resize(w, h, { fit: 'fill' });
+    await (output.endsWith('.png') ? s.png() : s.jpeg({ quality: q, chromaSubsampling: q >= 90 ? '4:4:4' : '4:2:0' }))
+      .toFile(output);
     times.push(performance.now() - t);
   }
   const used = process.cpuUsage(cpu);

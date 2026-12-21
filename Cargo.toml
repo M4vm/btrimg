@@ -1,15 +1,17 @@
 [package]
 name = "btrimg"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Row-by-row image processing with low, predictable memory use"
 license = "MIT"
-keywords = ["image", "resize", "jpeg", "streaming", "thumbnail"]
+keywords = ["image", "resize", "jpeg", "png", "thumbnail"]
 categories = ["multimedia::images"]
+exclude = ["/bench", "/fuzz", "/.github"]
 
 [dependencies]
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+png = "0.18.1"
 zune-core = "0.5.4"
 zune-jpeg = "0.5.17"
 
