@@ -1,0 +1,14 @@
+[package]
+name = "research"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+zune-jpeg = "0.5.17"
+zune-core = "0.5"
+libjpeg-turbo-rs = "0.10.2"
+memchr = "2"
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1

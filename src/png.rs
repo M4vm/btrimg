@@ -1,11 +1,13 @@
-use std::io::{BufRead, Seek, Write};
+use std::io::{BufRead, Seek, SeekFrom, Write};
 
 use png::{
-    BitDepth, ColorType, Decoder, DecodingError, Encoder, EncodingError, Reader, Transformations,
+    BitDepth, ColorType, Decoder, DecodingError, Encoder, EncodingError, Info, Reader,
+    Transformations,
 };
 
 use crate::limits::Budget;
 use crate::orient::Orientation;
+use crate::profile;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Error, Result};
 
@@ -13,6 +15,7 @@ pub(crate) struct PngSource<R: BufRead + Seek> {
     reader: Reader<R>,
     info: ImageInfo,
     orientation: Orientation,
+    profile: Option<Vec<u8>>,
     /// Interlaced images arrive out of order, so they are decoded whole.
     interlaced: bool,
     image: Vec<u8>,
@@ -28,9 +31,13 @@ fn decode_error(e: DecodingError) -> Error {
 }
 
 impl<R: BufRead + Seek> PngSource<R> {
-    pub(crate) fn new(input: R, budget: &mut Budget) -> Result<Self> {
+    pub(crate) fn new(mut input: R, budget: &mut Budget) -> Result<Self> {
+        // If this fails to read, so will the decoder.
+        let profile = profile::from_png(&mut input).ok().flatten();
+        input.seek(SeekFrom::Start(0))?;
         let mut decoder = Decoder::new(input);
-        // Compressed text and profiles are unused and can expand enormously.
+        // Compressed text is unused and can expand enormously. So can a profile,
+        // which was read above with a limit.
         decoder.set_ignore_text_chunk(true);
         decoder.set_ignore_iccp_chunk(true);
         // 8 bits per channel, with palettes and transparency expanded.
@@ -64,6 +71,7 @@ impl<R: BufRead + Seek> PngSource<R> {
             reader,
             info,
             orientation,
+            profile,
             interlaced,
             image: Vec::new(),
             y: 0,
@@ -72,6 +80,11 @@ impl<R: BufRead + Seek> PngSource<R> {
 
     pub(crate) fn orientation(&self) -> Orientation {
         self.orientation
+    }
+
+    /// The colour profile. Not checked.
+    pub(crate) fn take_profile(&mut self) -> Option<Vec<u8>> {
+        self.profile.take()
     }
 }
 
@@ -100,14 +113,19 @@ impl<R: BufRead + Seek> RowSource for PngSource<R> {
 }
 
 /// `source` must not be YCbCr.
-pub(crate) fn encode<S: RowSource, W: Write>(mut source: S, writer: W) -> Result<()> {
+pub(crate) fn encode<S: RowSource, W: Write>(
+    mut source: S,
+    profile: Option<Vec<u8>>,
+    writer: W,
+) -> Result<()> {
     let info = source.info();
     let side = |n: usize| {
         u32::try_from(n).map_err(|_| Error::InvalidArgument(format!("{n} px is too large for PNG")))
     };
-    let mut encoder = Encoder::new(writer, side(info.width)?, side(info.height)?);
-    encoder.set_depth(BitDepth::Eight);
-    encoder.set_color(match info.format {
+    let mut header = Info::with_size(side(info.width)?, side(info.height)?);
+    header.icc_profile = profile.map(Into::into);
+    header.bit_depth = BitDepth::Eight;
+    header.color_type = match info.format {
         PixelFormat::Luma => ColorType::Grayscale,
         PixelFormat::LumaA => ColorType::GrayscaleAlpha,
         PixelFormat::Rgb => ColorType::Rgb,
@@ -115,11 +133,12 @@ pub(crate) fn encode<S: RowSource, W: Write>(mut source: S, writer: W) -> Result
         PixelFormat::YCbCr | PixelFormat::YCbCrRepeated => {
             unreachable!("PNG output is converted to RGB first")
         }
-    });
+    };
     let encode_error = |e| match e {
         EncodingError::IoError(e) => Error::Io(e),
         e => Error::Encode(e.to_string()),
     };
+    let encoder = Encoder::with_info(writer, header).map_err(encode_error)?;
     let mut writer = encoder.write_header().map_err(encode_error)?;
     let mut rows = writer
         .stream_writer_with_size(32 * 1024)

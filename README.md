@@ -23,6 +23,8 @@ btrimg::open("in.jpg")
 - Crop
 - Turns photos upright from their EXIF orientation
 - Handles transparency correctly, with a background colour for JPEG output
+- Keeps colour profiles, so wide-gamut photos (such as Display P3 from recent
+  phones) look right
 - Refuses images over a pixel or memory limit before decoding them. By default
   that is 268 megapixels or 512 MiB; change it with `max_pixels` and `max_memory`.
 
@@ -34,15 +36,20 @@ btrimg::open("in.jpg")
 
 | Task | btrimg | `image` | sharp |
 |---|---|---|---|
-| JPEG to JPEG, 800x533 | 87 ms, 7 MB | 118 ms, 84 MB | 76 ms, 99 MB |
-| JPEG to JPEG, 3000x2000 | 139 ms, 6 MB | 205 ms, 125 MB | 160 ms, 240 MB |
-| Progressive JPEG to JPEG, 800x533 | 313 ms, 76 MB | 344 ms, 153 MB | 246 ms, 186 MB |
-| PNG to PNG, 800x533 | 305 ms, 5 MB | 269 ms, 84 MB | 297 ms, 141 MB |
-| JPEG to JPEG, 800x533, 8 at once | 53 img/s, 23 MB | 36 img/s, 641 MB | 61 img/s, 240 MB |
+| JPEG to JPEG, 800x533 | 46 ms, 5 MB | 118 ms, 84 MB | 77 ms, 99 MB |
+| JPEG to JPEG, 3000x2000 | 124 ms, 6 MB | 202 ms, 125 MB | 165 ms, 239 MB |
+| Progressive JPEG to JPEG, 800x533 | 317 ms, 76 MB | 346 ms, 153 MB | 241 ms, 190 MB |
+| PNG to PNG, 800x533 | 276 ms, 6 MB | 264 ms, 84 MB | 291 ms, 143 MB |
+| JPEG to JPEG, 800x533, 8 at once | 108 img/s, 9 MB | 35 img/s, 641 MB | 62 img/s, 255 MB |
 
 The JPEG has its colour stored at half size (4:2:0), as phones and most
-software do. Photos without that gain less. Memory is the peak for the whole
+software do. Memory is the peak for the whole
 process; about 70 MB of sharp's figure is Node itself.
+
+Ordinary JPEGs are partly shrunk while they are decoded when the output is much
+smaller, as sharp does too. On test photos the difference from an exact resize
+was 45 to 56 dB, against 31 to 34 dB for saving at quality 80. Turn it off with
+`fast_shrink(false)`.
 
 Run them yourself with the programs in `bench/`; usage is at the top of each
 file. Laptops slow down when hot, so pause between runs.
@@ -64,11 +71,14 @@ are for 24 MP:
 
 ## Known limits
 
-- Metadata and colour profiles are dropped, so wide-gamut photos (such as
-  Display P3 from recent phones) look slightly dull.
+- Colours are never converted, only labelled with the original profile. Profiles
+  that do not match the output, such as CMYK ones, or are over 4 MB are dropped.
+- Other metadata is dropped, including the PNG chunks that describe colour
+  without a profile (`gAMA`, `cHRM`, `cICP`).
 - PNG output is always 8 bits per channel and never uses a palette.
 - Fast code exists for x86-64 with AVX2 and for 64-bit ARM. The ARM version is
   tested but has not been benchmarked. Other CPUs use slower portable code.
+- Progressive JPEGs use a slower decoder (`zune-jpeg`), and sharp is faster there.
 - One thread per image. Run several pipelines at once to use more cores.
 
 ## Fuzzing
