@@ -14,23 +14,56 @@
 //! ```
 //!
 //! It reads and writes JPEG and PNG, and can crop, resize with a Lanczos3
-//! filter, and turn photos upright from their EXIF orientation.
+//! filter, and turn photos upright from their EXIF orientation. Colour profiles
+//! are copied to the output, so wide-gamut photos keep their look.
+//!
+//! # On a server
+//!
+//! Images over a pixel or memory limit are refused before they are decoded, so
+//! uploads can be passed in as they are. The error says whose fault a failure is:
+//!
+//! ```
+//! use btrimg::{Error, Fit};
+//!
+//! fn thumbnail(upload: Vec<u8>) -> Result<Vec<u8>, (u16, String)> {
+//!     btrimg::from_bytes(upload)
+//!         .resize(400, 400, Fit::Cover)
+//!         .max_memory(64 << 20)
+//!         .jpeg(80)
+//!         .to_bytes()
+//!         .map_err(|e| match e {
+//!             Error::Decode(_) => (415, e.to_string()),
+//!             Error::LimitExceeded(_) => (413, e.to_string()),
+//!             _ => (500, e.to_string()),
+//!         })
+//! }
+//!
+//! assert_eq!(thumbnail(b"not an image".to_vec()).unwrap_err().0, 415);
+//! ```
+//!
+//! A pipeline runs on the thread that calls it and does not start others. Run
+//! several at once to use more cores. In async code, use something like
+//! `spawn_blocking`, as an image can take a tenth of a second or more.
 //!
 //! # Memory
 //!
-//! Most work needs only a few dozen rows. These cases need the whole image, or
-//! the whole *output* for the last one, and count towards
-//! [`Pipeline::max_memory`]:
+//! Most work needs only a few dozen rows. These cases need more, and count
+//! towards [`Pipeline::max_memory`]:
 //!
-//! - progressive and non-interleaved JPEG input
-//! - interlaced PNG input
-//! - photos stored rotated or upside down
+//! - Progressive JPEGs, and those with a scan per colour, are held in memory
+//!   whole. When the output is much smaller, only a small part of the data is
+//!   kept.
+//! - Interlaced PNGs are held in memory whole.
+//! - Photos stored rotated or upside down need the whole *output* in memory.
 //!
 //! # Not supported yet
 //!
-//! Metadata and colour profiles are dropped, so images in wide-gamut spaces
-//! such as Display P3 look slightly dull. PNG output is always 8 bits per
-//! channel without a palette. Only the first frame of an animated PNG is used.
+//! Colours are never converted, and metadata other than the colour profile is
+//! dropped. So are profiles that do not match the output, such as CMYK ones. PNG
+//! output is always 8 bits per channel without a palette. Only the first frame of
+//! an animated PNG is used.
+
+#![warn(missing_docs)]
 
 mod alpha;
 mod baseline;
@@ -47,6 +80,7 @@ mod reader;
 mod resize;
 mod row;
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -124,6 +158,22 @@ pub struct Pipeline {
     limits: Limits,
 }
 
+impl fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The bytes of an image are of no use in a log.
+        let input = match &self.input {
+            Input::Path(p) => format!("{p:?}"),
+            Input::Bytes(b) => format!("{} bytes", b.len()),
+        };
+        f.debug_struct("Pipeline")
+            .field("input", &format_args!("{input}"))
+            .field("crop", &self.crop)
+            .field("resize", &self.resize)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Pipeline {
     fn new(input: Input) -> Self {
         Self {
@@ -180,8 +230,8 @@ impl Pipeline {
     /// Write JPEG with the given quality, from 1 to 100.
     ///
     /// Without a call to this or [`png`](Self::png), [`save`](Self::save) goes
-    /// by the file extension and everything else keeps the input format. JPEG
-    /// quality is then 80.
+    /// by the file extension, and [`to_bytes`](Self::to_bytes) and
+    /// [`write_to`](Self::write_to) keep the input format. JPEG quality is then 80.
     pub fn jpeg(mut self, quality: u8) -> Self {
         self.format = Some(Format::Jpeg);
         self.quality = quality;
@@ -214,6 +264,10 @@ impl Pipeline {
 
     /// Run the pipeline and write the result to `path`.
     ///
+    /// Unless [`jpeg`](Self::jpeg) or [`png`](Self::png) was called, the extension
+    /// decides the format: `jpg`, `jpeg` or `png`. Any other is an error. Without
+    /// an extension the input format is kept.
+    ///
     /// The file is written under a temporary name and renamed at the end, so a
     /// failure never leaves a broken file or damages an existing one.
     pub fn save(mut self, path: impl AsRef<Path>) -> Result<()> {
@@ -225,7 +279,13 @@ impl Pipeline {
                 Some(e) if e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") => {
                     Some(Format::Jpeg)
                 }
-                _ => None,
+                Some(e) => {
+                    return Err(Error::InvalidArgument(format!(
+                        "cannot tell the output format from the extension {e:?}; \
+                         use .jpg, .jpeg or .png, or call jpeg() or png()"
+                    )))
+                }
+                None => None,
             };
         }
         let mut name = path
@@ -536,6 +596,16 @@ fn plan_resize((sw, sh): (usize, usize), (w, h, fit): (u32, u32, Fit)) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipelines_can_be_logged_and_sent_to_threads() {
+        fn check<T: Send + Sync + 'static>() {}
+        check::<Pipeline>();
+        check::<Error>();
+        let text = format!("{:?}", from_bytes(vec![7; 1000]).resize(8, 9, Fit::Fill));
+        assert!(text.contains("1000 bytes") && text.contains("8, 9, Fill"));
+        assert!(text.len() < 200);
+    }
 
     #[test]
     fn plans_each_fit() {
