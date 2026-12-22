@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
     p = match flags >> 2 & 3 {
         0 => p.png(),
         1 => p.jpeg(quality & 127),
+        2 => p.webp(quality & 127),
         _ => p,
     };
     p = p.auto_orient(flags & 16 == 0).fast_shrink(flags & 32 == 0);
@@ -30,7 +31,7 @@ fuzz_target!(|data: &[u8]| {
     let outputs = [
         Output::new(),
         Output::new().resize(h.into(), x.into(), Fit::Cover).png(),
-        Output::new().resize(20, w.into(), Fit::Fill).jpeg(95),
+        Output::new().resize(20, w.into(), Fit::Fill).webp(60),
     ];
     let count = if y & 128 == 0 { 1 } else { 3 };
     if p.to_bytes_many(outputs[..count].iter().copied()).is_ok() {

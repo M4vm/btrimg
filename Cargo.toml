@@ -6,13 +6,14 @@ rust-version = "1.88"
 description = "Row-by-row image processing with low, predictable memory use"
 license = "MIT"
 repository = "https://github.com/M4vm/btrimg"
-keywords = ["image", "resize", "jpeg", "png", "thumbnail"]
+keywords = ["image", "resize", "jpeg", "png", "webp"]
 categories = ["multimedia::images"]
 exclude = ["/bench", "/fuzz", "/.github"]
 
 [dependencies]
 # The feature also makes `png` compress with zlib-rs, which is twice as fast.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+image-webp = "0.2.5"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 memchr = "2"
 # 0.9 needs a newer Rust than the one above.

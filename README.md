@@ -33,7 +33,7 @@ btrimg::open("in.jpg").save_many([
 
 ## Features
 
-- Reads and writes JPEG and PNG
+- Reads and writes JPEG, PNG and WebP, all without C code
 - Lanczos3 resize that fits inside a box, covers it, or stretches to it
 - Makes several sizes from one decode, each with its own format and quality
 - Crop
@@ -71,6 +71,13 @@ last bit of precision. On test photos the difference from an exact resize was 40
 to 56 dB, against 31 to 35 dB for saving at quality 80. Turn it off with
 `fast_shrink(false)`.
 
+WebP files were 17% to 39% smaller than JPEGs at the same quality setting on two
+photos in different sizes (the pictures are not equally sharp), but slower to make: 24 MP to 800x533 took 143 to 213 ms
+in 5 MB, and to 3000x2000 about 1.1 s in 9 MB. The encoder is our own. On ten
+photos of the Kodak set and three wallpapers, its files were 2.6% smaller than
+those of libwebp's default method at equal PSNR and 2.8% at equal SSIM, in about
+the same time and a fraction of the memory.
+
 Run them yourself with the programs in `bench/`; usage is at the top of each
 file. Laptops slow down when hot, so pause between runs.
 
@@ -85,6 +92,8 @@ are for 24 MP:
 | The same, resized to over about 30% of the width | 76 MB (150 MB if colour is stored at full size) |
 | The same, not resized | 140 MB (double if colour is stored at full size) |
 | Interlaced PNG | 70 MB |
+| Reading WebP | 9 MB in all for a lossy file of 2 MB, 13 MB if it is transparent, 32 MB for a lossless one of 23 MB. The file itself is held in memory |
+| Writing WebP | about the size of the file. `max_memory` counts 2 bytes per output pixel, or 8 if it may be transparent |
 | Converting to sRGB | 8 MB, by estimate |
 | Several sizes at once | all but the largest output |
 | Photo stored rotated, when resized | the size of the output |
@@ -99,6 +108,8 @@ are for 24 MP:
 - Profiles that do not match the output or are over 4 MB are dropped.
 - Other metadata is dropped, including the PNG chunks that describe colour
   without a profile (`gAMA`, `cHRM`, `cICP`).
+- WebP output is always lossy, except for transparency, and up to 16383 px per
+  side. Only the first frame of an animation is read.
 - PNG output is always 8 bits per channel and never uses a palette.
 - Fast code exists for x86-64 with AVX2 and for 64-bit ARM. The ARM version is
   tested but has not been benchmarked. Other CPUs use slower portable code.
@@ -117,4 +128,5 @@ cargo +nightly fuzz run pipeline fuzz/corpus/pipeline fuzz/seeds
 ## Licence
 
 MIT. The `jpeg-encoder` dependency is also covered by the IJG licence: this
-software is based in part on the work of the Independent JPEG Group.
+software is based in part on the work of the Independent JPEG Group. Parts of the
+WebP encoder come from the WebM project, see `LICENSE-WebM`.
