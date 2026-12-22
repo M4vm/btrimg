@@ -82,6 +82,7 @@ mod jpeg_out;
 mod limits;
 mod metadata;
 mod orient;
+mod overlay;
 mod pad;
 mod png;
 mod profile;
@@ -107,6 +108,8 @@ use jpeg::{JpegSource, Target, ToRgb};
 use limits::{Budget, Limits};
 use metadata::{Changes, Metadata};
 use orient::{Orient, Orientation};
+use overlay::{Compose, Picture};
+pub use overlay::{Overlay, Position};
 use pad::{Pad, Sides};
 use png::PngSource;
 use reader::SeekBuffer;
@@ -218,6 +221,13 @@ impl Output {
 /// metadata of the input.
 type Resized = (Vec<Box<dyn RowSource>>, usize, Orientation, Metadata);
 
+/// What differs when a picture is used as an overlay.
+#[derive(Clone, Copy)]
+struct Settings {
+    srgb: bool,
+    limits: Limits,
+}
+
 /// All that is left is to encode.
 struct Job {
     source: Box<dyn RowSource>,
@@ -239,7 +249,7 @@ pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Pipeline {
 /// Steps to run once an output method is called.
 ///
 /// The steps always run in the same order, however they are called: turn
-/// upright, rotate and flip, crop, resize, add borders, encode.
+/// upright, rotate and flip, crop, resize, add borders, put overlays on, encode.
 #[must_use = "nothing happens until the pipeline is written out"]
 pub struct Pipeline {
     input: Input,
@@ -254,6 +264,7 @@ pub struct Pipeline {
     resize: Option<(u32, u32, Fit)>,
     /// Top, right, bottom and left.
     border: [u32; 4],
+    overlays: Vec<Overlay>,
     enlarge: bool,
     background: [u8; 3],
     format: Option<Format>,
@@ -274,6 +285,7 @@ impl fmt::Debug for Pipeline {
             .field("crop", &self.crop)
             .field("resize", &self.resize)
             .field("border", &self.border)
+            .field("overlays", &self.overlays.len())
             .field("enlarge", &self.enlarge)
             .field("format", &self.format)
             .finish_non_exhaustive()
@@ -293,6 +305,7 @@ impl Pipeline {
             crop: None,
             resize: None,
             border: [0; 4],
+            overlays: Vec::new(),
             enlarge: true,
             background: [255; 3],
             format: None,
@@ -356,6 +369,17 @@ impl Pipeline {
     /// given size, use [`Fit::Pad`]. With both, the border goes around that.
     pub fn pad(mut self, top: u32, right: u32, bottom: u32, left: u32) -> Self {
         self.border = [top, right, bottom, left];
+        self
+    }
+
+    /// Put another picture on top, once this one has its final size and borders.
+    /// Several calls add up, and later ones go on top of earlier ones.
+    ///
+    /// Its colours are converted to match this picture. It is held in memory as a
+    /// whole, which counts towards [`max_memory`](Self::max_memory), and the limits
+    /// of this pipeline hold for reading it too.
+    pub fn overlay(mut self, overlay: Overlay) -> Self {
+        self.overlays.push(overlay);
         self
     }
 
@@ -685,15 +709,15 @@ impl Pipeline {
                 "the quality must be 1 to 100".into(),
             ));
         }
-        if let Some(degrees) = self.bad_angle {
-            return Err(Error::InvalidArgument(format!(
-                "can only rotate by multiples of 90 degrees, not {degrees}"
-            )));
-        }
+        self.check()?;
         let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
+        let settings = Settings {
+            srgb: self.srgb,
+            limits: self.limits,
+        };
         let (jobs, first) = match input {
-            Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?), outputs)?,
-            Input::Bytes(b) => self.build(ZCursor::new(b), outputs)?,
+            Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?), outputs, settings)?,
+            Input::Bytes(b) => self.build(ZCursor::new(b), outputs, settings)?,
         };
         let mut work: Vec<_> = jobs.into_iter().zip(writers).collect();
         work.swap(0, first);
@@ -710,14 +734,76 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Looks for settings that are never possible.
+    fn check(&self) -> Result<()> {
+        if let Some(degrees) = self.bad_angle {
+            return Err(Error::InvalidArgument(format!(
+                "can only rotate by multiples of 90 degrees, not {degrees}"
+            )));
+        }
+        for overlay in &self.overlays {
+            overlay.image.check()?;
+            let share = overlay.share.unwrap_or(1.0);
+            // This also finds numbers that are not one.
+            if !(0.0..=1.0).contains(&overlay.opacity) || !(share > 0.0 && share <= 1.0) {
+                return Err(Error::InvalidArgument(
+                    "the opacity and share of an overlay must be 0 to 1".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The finished picture in sRGB, to put on one of the given size.
+    fn picture(
+        &self,
+        share: Option<f32>,
+        (width, height): (usize, usize),
+        limits: Limits,
+        budget: &mut Budget,
+    ) -> Result<Picture> {
+        let mut output = Output::new().png();
+        if let Some(share) = share {
+            let side = |n: usize| ((n as f64 * f64::from(share)).round() as u32).max(1);
+            output = output.resize(side(width), side(height), Fit::Inside);
+        }
+        let settings = Settings { srgb: true, limits };
+        let (mut jobs, _) = match &self.input {
+            Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?), &[output], settings)?,
+            Input::Bytes(b) => self.build(ZCursor::new(b.clone()), &[output], settings)?,
+        };
+        let mut source = jobs.remove(0).source;
+        let info = source.info();
+        budget.claim(&[info.width, info.height, 4 + overlay::MEMORY])?;
+        let mut pixels = Vec::with_capacity(info.width * info.height * 4);
+        for _ in 0..info.height {
+            let row = source.next_row()?;
+            match info.format {
+                PixelFormat::Luma => pixels.extend(row.iter().flat_map(|&v| [v, v, v, 255])),
+                PixelFormat::LumaA => {
+                    pixels.extend(row.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]));
+                }
+                PixelFormat::Rgba => pixels.extend_from_slice(row),
+                _ => pixels.extend(row.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])),
+            }
+        }
+        Ok(Picture {
+            width: info.width,
+            height: info.height,
+            pixels,
+        })
+    }
+
     /// Chains the stages up to, but not including, the encoders. Also returns
     /// which job has to run first. That one needs no memory for its result.
     fn build<R: BufRead + Seek + 'static>(
         &self,
         mut input: R,
         outputs: &[Output],
+        settings: Settings,
     ) -> Result<(Vec<Job>, usize)> {
-        let mut budget = Budget::new(self.limits);
+        let srgb = settings.srgb;
+        let mut budget = Budget::new(settings.limits);
         let from = sniff(&mut input)?;
         let formats: Vec<Format> = outputs
             .iter()
@@ -729,12 +815,12 @@ impl Pipeline {
         let (sources, first, orientation, metadata) = match from {
             Format::Jpeg => {
                 // Colours that stay as they are can skip a trip through RGB.
-                let keep_ycbcr = !self.srgb && !formats.contains(&Format::Png);
+                let keep_ycbcr = !srgb && !formats.contains(&Format::Png);
                 let mut jpeg = JpegSource::new(input, keep_ycbcr, &mut budget)?;
                 let orientation = self.wanted_turn(jpeg.orientation());
                 let metadata = jpeg.metadata();
                 let mut from_cmyk = None;
-                if let (true, Some(profile)) = (self.srgb, &metadata.profile) {
+                if let (true, Some(profile)) = (srgb, &metadata.profile) {
                     if jpeg.is_cmyk() {
                         from_cmyk = Conversion::new(profile, PixelFormat::Cmyk, &mut budget)?;
                     } else {
@@ -759,13 +845,14 @@ impl Pipeline {
                                 windows: plan.windows,
                                 width: plan.width,
                                 height: plan.height,
-                                // Turning and borders could split the repeated
+                                // Turning, borders and overlays could split the repeated
                                 // colour samples.
                                 half_chroma: !to_rgb(i)
                                     && (formats[i] == Format::WebP
                                         || jpeg_out::halves_chroma(quality(i)))
                                     && orientation == Orientation::default()
-                                    && !self.adds_border(&outputs[i]),
+                                    && !self.adds_border(&outputs[i])
+                                    && self.overlays.is_empty(),
                             }
                         })
                         .collect();
@@ -789,7 +876,7 @@ impl Pipeline {
                     } else {
                         Box::new(jpeg.into_rows(&mut budget)?)
                     };
-                    self.crop_and_resize(rows, rect, plans, &formats, first, &mut budget)?
+                    self.crop_and_resize(rows, rect, plans, &formats, first, srgb, &mut budget)?
                 };
                 (sources, first, orientation, metadata)
             }
@@ -802,6 +889,7 @@ impl Pipeline {
                     metadata,
                     &formats,
                     outputs,
+                    srgb,
                     &mut conversion,
                     &mut budget,
                 )?
@@ -815,6 +903,7 @@ impl Pipeline {
                     metadata,
                     &formats,
                     outputs,
+                    srgb,
                     &mut conversion,
                     &mut budget,
                 )?
@@ -835,6 +924,19 @@ impl Pipeline {
             if self.adds_border(&outputs[i]) {
                 let sides = self.border_for(&outputs[i], source.info())?;
                 source = Box::new(Pad::new(source, sides, self.background));
+            }
+            for overlay in &self.overlays {
+                let info = source.info();
+                let size = (info.width, info.height);
+                let image = &overlay.image;
+                let mut picture =
+                    image.picture(overlay.share, size, settings.limits, &mut budget)?;
+                let profile = metadata.profile.as_ref();
+                let own = profile.filter(|p| conversion.is_none() && profile::fits(p, info.format));
+                if let Some(own) = own.filter(|p| profile::fits(p, PixelFormat::Rgb)) {
+                    srgb::from_srgb(own, &mut picture.pixels, &mut budget)?;
+                }
+                source = Box::new(Compose::new(source, overlay, picture));
             }
             debug_assert!(format != Format::Png || source.info().format != PixelFormat::YCbCr);
             let stored = match (format, source.info().format) {
@@ -884,16 +986,17 @@ impl Pipeline {
         metadata: Metadata,
         formats: &[Format],
         outputs: &[Output],
+        srgb: bool,
         conversion: &mut Option<Conversion>,
         budget: &mut Budget,
     ) -> Result<Resized> {
         let orientation = self.wanted_turn(orientation);
-        if let (true, Some(profile)) = (self.srgb, &metadata.profile) {
+        if let (true, Some(profile)) = (srgb, &metadata.profile) {
             *conversion = Conversion::new(profile, source.info().format, budget)?;
         }
         let (rect, plans) = self.plan(source.info(), orientation, outputs)?;
         let first = largest(&plans, rect);
-        let sources = self.crop_and_resize(source, rect, plans, formats, first, budget)?;
+        let sources = self.crop_and_resize(source, rect, plans, formats, first, srgb, budget)?;
         Ok((sources, first, orientation, metadata))
     }
 }
@@ -979,6 +1082,7 @@ impl Pipeline {
         Ok((rect, plans))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn crop_and_resize(
         &self,
         source: impl RowSource + 'static,
@@ -986,6 +1090,7 @@ impl Pipeline {
         plans: Vec<Option<ResizePlan>>,
         formats: &[Format],
         first: usize,
+        srgb: bool,
         budget: &mut Budget,
     ) -> Result<Vec<Box<dyn RowSource>>> {
         let info = source.info();
@@ -994,7 +1099,7 @@ impl Pipeline {
             source = Box::new(Crop::new(source, rect));
         }
         // A background in sRGB has to wait until the image is too.
-        let background = |to| (to == Format::Jpeg && !self.srgb).then_some(self.background);
+        let background = |to| (to == Format::Jpeg && !srgb).then_some(self.background);
         if plans.len() > 1 {
             let wants: Vec<Want> = plans
                 .into_iter()
@@ -1207,7 +1312,7 @@ mod tests {
         check::<Error>();
         let text = format!("{:?}", from_bytes(vec![7; 1000]).resize(8, 9, Fit::Fill));
         assert!(text.contains("1000 bytes") && text.contains("8, 9, Fill"));
-        assert!(text.len() < 200);
+        assert!(text.len() < 250);
     }
 
     #[test]

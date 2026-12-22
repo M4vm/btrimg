@@ -14,6 +14,15 @@ use crate::{Error, Result};
 /// the profile itself.
 const MEMORY: usize = 8 << 20;
 
+fn read(profile: &[u8]) -> Option<ColorProfile> {
+    let options = ParsingOptions {
+        max_profile_size: crate::profile::MAX_LEN,
+        max_allowed_clut_size: crate::profile::MAX_LEN,
+        ..Default::default()
+    };
+    ColorProfile::new_from_slice_with_options(profile, options).ok()
+}
+
 #[derive(Clone)]
 pub(crate) enum Conversion {
     /// The colours are sRGB already.
@@ -68,12 +77,7 @@ impl Conversion {
     }
 
     fn read(profile: &[u8], format: PixelFormat) -> Option<Self> {
-        let options = ParsingOptions {
-            max_profile_size: crate::profile::MAX_LEN,
-            max_allowed_clut_size: crate::profile::MAX_LEN,
-            ..Default::default()
-        };
-        let from = ColorProfile::new_from_slice_with_options(profile, options).ok()?;
+        let from = read(profile)?;
         let to = ColorProfile::new_srgb();
         let transform = |a, b| {
             from.create_transform_8bit(a, &to, b, TransformOptions::default())
@@ -124,6 +128,30 @@ impl Conversion {
             _ => None,
         }
     }
+}
+
+/// Converts RGBA pixels from sRGB to the colours of `profile`, which is for RGB. If
+/// it cannot be used that way round, nothing changes.
+pub(crate) fn from_srgb(profile: &[u8], pixels: &mut [u8], budget: &mut Budget) -> Result<()> {
+    budget.claim(&[MEMORY])?;
+    budget.claim(&[profile.len(), 4])?;
+    let Some(transform) = read(profile).and_then(|to| {
+        let options = TransformOptions::default();
+        ColorProfile::new_srgb()
+            .create_transform_8bit(Layout::Rgba, &to, Layout::Rgba, options)
+            .ok()
+    }) else {
+        return Ok(());
+    };
+    let mut before = Vec::new();
+    for part in pixels.chunks_mut(4096) {
+        before.clear();
+        before.extend_from_slice(part);
+        if transform.transform(&before, part).is_err() {
+            part.copy_from_slice(&before);
+        }
+    }
+    Ok(())
 }
 
 /// A stage that applies a [`Conversion`].
