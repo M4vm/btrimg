@@ -73,6 +73,11 @@ last bit of precision. On test photos the difference from an exact resize was 40
 to 56 dB, against 31 to 35 dB for saving at quality 80. Turn it off with
 `fast_shrink(false)`.
 
+The JPEG encoder is our own too. At the same settings it writes the same image
+data as libjpeg-turbo, bit for bit, in about the same time. The table was made
+before it replaced the `jpeg-encoder` crate, so large JPEGs are faster now: 24 MP
+at full size takes about 40% of the time it did.
+
 WebP files were 17% to 39% smaller than JPEGs at the same quality setting on two
 photos in different sizes (the pictures are not equally sharp), but slower to make: 24 MP to 800x533 took 143 to 213 ms
 in 5 MB, and to 3000x2000 about 1.1 s in 9 MB. The encoder is our own. On ten
@@ -129,6 +134,4 @@ cargo +nightly fuzz run pipeline fuzz/corpus/pipeline fuzz/seeds
 
 ## Licence
 
-MIT. The `jpeg-encoder` dependency is also covered by the IJG licence: this
-software is based in part on the work of the Independent JPEG Group. Parts of the
-WebP encoder come from the WebM project, see `LICENSE-WebM`.
+MIT. Parts of the WebP encoder come from the WebM project, see `LICENSE-WebM`.
