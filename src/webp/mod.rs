@@ -1,5 +1,6 @@
 //! Reading and writing WebP.
 
+mod animation;
 mod bits;
 mod filter;
 mod lossless;
@@ -13,6 +14,7 @@ mod vp8;
 
 use std::io::Write;
 
+pub(crate) use animation::{count, WebpEncoder, WebpFrames, ENCODER_MEMORY};
 pub(crate) use read::{File, WebpSource};
 
 use crate::metadata::Metadata;
@@ -72,13 +74,29 @@ fn check_side(width: usize, height: usize) -> Result<()> {
     Ok(())
 }
 
+/// Names and contents.
+type Chunks = Vec<([u8; 4], Vec<u8>)>;
+
 /// Writes a lossy WebP. `source` must not be CMYK.
 pub(crate) fn encode<S: RowSource, W: Write>(
-    mut source: S,
+    source: S,
     quality: u8,
     metadata: Metadata,
     writer: W,
 ) -> Result<()> {
+    let info = source.info();
+    let (chunks, see_through) = lossy_picture(source, quality)?;
+    write_file(
+        (info.width, info.height),
+        see_through,
+        metadata,
+        chunks,
+        writer,
+    )
+}
+
+/// The chunks of a lossy picture, and whether any of it is transparent.
+fn lossy_picture<S: RowSource>(mut source: S, quality: u8) -> Result<(Chunks, bool)> {
     let info = source.info();
     let (width, height) = (info.width, info.height);
     check_side(width, height)?;
@@ -164,7 +182,7 @@ pub(crate) fn encode<S: RowSource, W: Write>(
     }
     drop(alpha);
     chunks.push((*b"VP8 ", frame));
-    write_file((width, height), see_through, metadata, chunks, writer)
+    Ok((chunks, see_through))
 }
 
 /// Writes a file around the chunks of a picture. If they are not all it needs,
@@ -173,7 +191,7 @@ fn write_file<W: Write>(
     (width, height): (usize, usize),
     see_through: bool,
     metadata: Metadata,
-    picture: Vec<([u8; 4], Vec<u8>)>,
+    picture: Chunks,
     mut writer: W,
 ) -> Result<()> {
     let Metadata {
@@ -184,6 +202,7 @@ fn write_file<W: Write>(
         | u8::from(see_through) << 4
         | u8::from(exif.is_some()) << 3
         | u8::from(xmp.is_some()) << 2;
+    let flags = flags | u8::from(picture[0].0 == *b"ANIM") << 1;
     if picture.len() > 1 || flags & !(1 << 4) != 0 {
         let mut header = vec![flags, 0, 0, 0];
         for side in [width, height] {
@@ -204,6 +223,10 @@ fn write_file<W: Write>(
     writer.write_all(b"RIFF")?;
     writer.write_all(&size.to_le_bytes())?;
     writer.write_all(b"WEBP")?;
+    write_chunks(chunks, &mut writer)
+}
+
+fn write_chunks(chunks: Chunks, writer: &mut impl Write) -> Result<()> {
     for (name, content) in chunks {
         writer.write_all(&name)?;
         writer.write_all(&(content.len() as u32).to_le_bytes())?;
@@ -244,10 +267,23 @@ fn encode_alpha(alpha: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
 
 /// Writes a lossless WebP. `source` must hold gray or RGB.
 pub(crate) fn encode_lossless<S: RowSource, W: Write>(
-    mut source: S,
+    source: S,
     metadata: Metadata,
     writer: W,
 ) -> Result<()> {
+    let info = source.info();
+    let (chunks, see_through) = lossless_picture(source)?;
+    write_file(
+        (info.width, info.height),
+        see_through,
+        metadata,
+        chunks,
+        writer,
+    )
+}
+
+/// The same as [`lossy_picture`] without loss.
+fn lossless_picture<S: RowSource>(mut source: S) -> Result<(Chunks, bool)> {
     let info = source.info();
     let size = (info.width, info.height);
     check_side(info.width, info.height)?;
@@ -281,7 +317,7 @@ pub(crate) fn encode_lossless<S: RowSource, W: Write>(
     })?;
     drop(source);
     lossless_out::add_header(&mut data, size, see_through);
-    write_file(size, see_through, metadata, vec![(*b"VP8L", data)], writer)
+    Ok((vec![(*b"VP8L", data)], see_through))
 }
 
 /// Bytes that encoding a lossless picture needs at most.

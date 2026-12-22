@@ -1,5 +1,6 @@
 //! Puts one picture on top of another, such as a logo or a watermark.
 
+use crate::animation::Canvas;
 use crate::jpeg_out::rgb_to_ycbcr;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Pipeline, Result};
@@ -130,13 +131,6 @@ impl Overlay {
     }
 }
 
-/// A picture in memory, as RGBA.
-pub(crate) struct Picture {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: Vec<u8>,
-}
-
 /// The stage that blends the pictures.
 pub(crate) struct Compose<S> {
     source: S,
@@ -201,7 +195,7 @@ impl Sample for u16 {
 impl<S: RowSource> Compose<S> {
     /// `source` must not have repeated colour samples or ink. The colours of
     /// `picture` have to mean the same as those of `source`.
-    pub(crate) fn new(source: S, overlay: &Overlay, picture: Picture) -> Self {
+    pub(crate) fn new(source: S, overlay: &Overlay, picture: Canvas) -> Self {
         let from = source.info();
         debug_assert!(!matches!(
             from.format,
@@ -348,7 +342,7 @@ mod tests {
             data: pixel.repeat(8),
             y: 0,
         };
-        let picture = Picture {
+        let picture = Canvas {
             width: top.len(),
             height: 1,
             pixels: top.as_flattened().to_vec(),

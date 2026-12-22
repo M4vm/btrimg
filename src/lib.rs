@@ -72,6 +72,7 @@
 #![warn(missing_docs)]
 
 mod alpha;
+mod animation;
 #[cfg(feature = "avif")]
 mod avif;
 mod baseline;
@@ -80,6 +81,7 @@ mod crop;
 mod deep;
 mod error;
 mod filter;
+mod gif;
 mod idct;
 mod jpeg;
 mod jpeg_out;
@@ -107,6 +109,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zune_core::bytestream::ZCursor;
 
 use alpha::{Flatten, Premultiply, Unpremultiply};
+use animation::{Canvas, CanvasSource, Frames};
 #[cfg(feature = "avif")]
 use avif::AvifSource;
 #[cfg(feature = "avif")]
@@ -115,11 +118,12 @@ use crop::{Crop, Rect};
 use deep::Narrow;
 pub use error::{Error, Result};
 use filter::{Blur, Gray, Sharpen};
+use gif::{GifEncoder, GifFrames};
 use jpeg::{JpegSource, Target, ToRgb};
 use limits::{Budget, Limits};
 use metadata::{Changes, Metadata};
 use orient::{Orient, Orientation};
-use overlay::{Compose, Picture};
+use overlay::Compose;
 pub use overlay::{Overlay, Position};
 use pad::{Pad, Sides};
 use png::PngSource;
@@ -128,7 +132,7 @@ use resize::{Resize, Window};
 use row::{ImageInfo, PixelFormat, RowSource};
 use split::Want;
 use srgb::{Conversion, ToSrgb};
-use webp::WebpSource;
+use webp::{WebpEncoder, WebpFrames, WebpSource};
 
 /// How [`Pipeline::resize`] treats the requested box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +167,8 @@ pub enum Format {
     Png,
     /// WebP, with or without loss.
     WebP,
+    /// GIF. It has at most 256 colours, or that many per frame.
+    Gif,
     /// AVIF. Needs the `avif` feature of this crate.
     #[cfg(feature = "avif")]
     Avif,
@@ -194,6 +200,8 @@ pub struct Info {
     pub orientation: u8,
     /// Whether it can have transparent parts.
     pub has_alpha: bool,
+    /// How many frames it has. More than 1 for moving GIF and WebP pictures.
+    pub frames: u32,
 }
 
 /// How to use a format.
@@ -291,6 +299,13 @@ impl Output {
         self
     }
 
+    /// Write GIF. See [`Pipeline::gif`].
+    pub fn gif(mut self) -> Self {
+        self.format = Some(Format::Gif);
+        self.kind = Kind::Plain;
+        self
+    }
+
     /// Write WebP without loss. See [`Pipeline::webp_lossless`].
     pub fn webp_lossless(mut self) -> Self {
         self.format = Some(Format::WebP);
@@ -337,6 +352,7 @@ pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Pipeline {
 pub struct Pipeline {
     input: Input,
     auto_orient: bool,
+    animated: bool,
     fast_shrink: bool,
     srgb: bool,
     keep_metadata: bool,
@@ -388,6 +404,7 @@ impl Pipeline {
         Self {
             input,
             auto_orient: true,
+            animated: false,
             fast_shrink: true,
             srgb: false,
             keep_metadata: false,
@@ -662,6 +679,40 @@ impl Pipeline {
         self
     }
 
+    /// Write GIF, with up to 256 colours per frame. [`dither`](Self::dither) says how
+    /// to show others.
+    ///
+    /// Colours are converted to sRGB, as GIF has no profiles. Pixels are either fully
+    /// transparent or not at all. WebP is far smaller and looks better, also for
+    /// moving pictures.
+    pub fn gif(mut self) -> Self {
+        self.format = Some(Format::Gif);
+        self.kind = Kind::Plain;
+        self
+    }
+
+    /// Whether to keep all frames of a moving GIF or WebP picture, if the output is
+    /// one of these too. Off by default, which uses only the first frame. Other
+    /// formats always get the first.
+    ///
+    /// Every frame goes through all steps. [`max_pixels`](Self::max_pixels) counts
+    /// all frames together.
+    ///
+    /// ```no_run
+    /// use btrimg::Fit;
+    ///
+    /// btrimg::open("in.gif")
+    ///     .animated(true)
+    ///     .resize(320, 320, Fit::Inside)
+    ///     .webp(75)
+    ///     .save("out.webp")?;
+    /// # Ok::<(), btrimg::Error>(())
+    /// ```
+    pub fn animated(mut self, on: bool) -> Self {
+        self.animated = on;
+        self
+    }
+
     /// Write WebP that keeps every pixel exactly.
     ///
     /// Files are usually a good deal smaller than PNG, most of all for graphics, but
@@ -737,6 +788,7 @@ impl Pipeline {
 
     fn read_info(&self, mut input: impl BufRead + Seek) -> Result<Info> {
         let format = sniff(&mut input)?;
+        let mut frames = 1;
         let (width, height, orientation, has_alpha) = match format {
             Format::Jpeg => {
                 let (width, height, orientation) = jpeg::read_info(input)?;
@@ -760,9 +812,16 @@ impl Pipeline {
                 let has_alpha = info.format.has_alpha();
                 (info.width, info.height, file.orientation(), has_alpha)
             }
+            Format::Gif => {
+                let header = gif::Header::read(&mut input)?;
+                frames = header.frames;
+                let upright = Orientation::default();
+                (header.width, header.height, upright, header.transparent)
+            }
             Format::WebP => {
                 let file = webp::File::read(&mut input, false)?;
                 let has_alpha = file.info.format.has_alpha();
+                frames = webp::count(&mut input)?.0.max(1);
                 (
                     file.info.width,
                     file.info.height,
@@ -779,6 +838,7 @@ impl Pipeline {
             height: height as u32,
             orientation: orientation.exif_value(),
             has_alpha,
+            frames: u32::try_from(frames).unwrap_or(u32::MAX),
         })
     }
 
@@ -917,38 +977,200 @@ impl Pipeline {
         }
         self.check()?;
         let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
+        match input {
+            Input::Path(p) => self.run_input(SeekBuffer::new(File::open(p)?), outputs, writers),
+            Input::Bytes(b) => self.run_input(ZCursor::new(b), outputs, writers),
+        }
+    }
+
+    fn run_input<R: BufRead + Seek + 'static, W: Write>(
+        &self,
+        mut input: R,
+        outputs: &[Output],
+        writers: Vec<W>,
+    ) -> Result<()> {
+        let from = sniff(&mut input)?;
+        let moves = |f: &Format| matches!(f, Format::Gif | Format::WebP);
+        if self.animated && moves(&from) && self.formats(outputs, from).iter().any(moves) {
+            let mut budget = Budget::new(self.limits);
+            if from == Format::Gif && gif::Header::read(&mut input)?.frames > 1 {
+                let frames = GifFrames::new(input, true, &mut budget)?;
+                let plays = frames.header().plays;
+                let described = (Orientation::default(), Metadata::default());
+                return self.run_frames(frames, plays, from, described, outputs, writers, budget);
+            }
+            if from == Format::WebP {
+                let (count, plays) = webp::count(&mut input)?;
+                if count > 1 {
+                    let mut frames = WebpFrames::new(input, self.keep_metadata, &mut budget)?;
+                    let metadata = std::mem::take(&mut frames.metadata);
+                    let described = (frames.orientation, metadata);
+                    return self
+                        .run_frames(frames, plays, from, described, outputs, writers, budget);
+                }
+            }
+            input.seek(SeekFrom::Start(0))?;
+        }
         let settings = Settings {
             srgb: self.srgb,
             limits: self.limits,
         };
-        let (jobs, first) = match input {
-            Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?), outputs, settings)?,
-            Input::Bytes(b) => self.build(ZCursor::new(b), outputs, settings)?,
-        };
+        let (jobs, first) = self.build(input, outputs, settings)?;
         let mut work: Vec<_> = jobs.into_iter().zip(writers).collect();
         work.swap(0, first);
-        for (job, mut writer) in work {
-            match job.format {
-                Format::Jpeg => {
-                    jpeg_out::encode(job.source, job.quality, job.metadata, &mut writer)?
-                }
-                Format::Png => {
-                    let kind = job.kind.for_png(self.dither);
-                    png::encode(job.source, kind, job.metadata, &mut writer)?
-                }
-                Format::WebP if job.kind == Kind::Lossless => {
-                    webp::encode_lossless(job.source, job.metadata, &mut writer)?
-                }
-                #[cfg(feature = "avif")]
-                Format::Avif => {
-                    let speed = self.avif_speed;
-                    avif::encode(job.source, job.quality, speed, job.metadata, &mut writer)?
-                }
-                Format::WebP => webp::encode(job.source, job.quality, job.metadata, &mut writer)?,
-            }
-            writer.flush()?;
+        for (job, writer) in work {
+            self.encode(job, writer)?;
         }
         Ok(())
+    }
+
+    fn encode(&self, mut job: Job, mut writer: impl Write) -> Result<()> {
+        match job.format {
+            Format::Jpeg => jpeg_out::encode(job.source, job.quality, job.metadata, &mut writer)?,
+            Format::Png => {
+                let kind = job.kind.for_png(self.dither);
+                png::encode(job.source, kind, job.metadata, &mut writer)?
+            }
+            Format::WebP if job.kind == Kind::Lossless => {
+                webp::encode_lossless(job.source, job.metadata, &mut writer)?
+            }
+            #[cfg(feature = "avif")]
+            Format::Avif => {
+                let speed = self.avif_speed;
+                avif::encode(job.source, job.quality, speed, job.metadata, &mut writer)?
+            }
+            Format::WebP => webp::encode(job.source, job.quality, job.metadata, &mut writer)?,
+            Format::Gif => {
+                let info = job.source.info();
+                let size = (info.width, info.height);
+                let mut encoder = GifEncoder::new(&mut writer, size, 1, self.dither)?;
+                encoder.add(Canvas::from_rows(&mut *job.source)?, 0)?;
+                encoder.finish()?
+            }
+        }
+        Ok(writer.flush()?)
+    }
+
+    /// Makes all outputs from a moving picture. Those that cannot move get the first
+    /// frame.
+    #[allow(clippy::too_many_arguments)]
+    fn run_frames<W: Write>(
+        &self,
+        mut frames: impl Frames,
+        plays: u32,
+        from: Format,
+        (orientation, metadata): (Orientation, Metadata),
+        outputs: &[Output],
+        writers: Vec<W>,
+        budget: Budget,
+    ) -> Result<()> {
+        enum Encoder<W> {
+            Waiting(W),
+            Gif(GifEncoder<W>),
+            WebP(WebpEncoder<W>),
+        }
+        let settings = Settings {
+            srgb: self.srgb,
+            limits: self.limits,
+        };
+        let mut encoders: Vec<_> = writers
+            .into_iter()
+            .map(|w| Some(Encoder::Waiting(w)))
+            .collect();
+        while let Some(delay) = frames.next_frame()? {
+            // Those that still wait for something.
+            let wanted: Vec<usize> = (0..outputs.len())
+                .filter(|&i| encoders[i].is_some())
+                .collect();
+            let outputs: Vec<Output> = wanted.iter().map(|&i| outputs[i]).collect();
+            let formats = self.formats(&outputs, from);
+            let mut budget = budget.clone();
+            let canvas = frames.canvas();
+            budget.claim(&[canvas.width, canvas.height, 4])?;
+            let source = CanvasSource::new(canvas.clone(), !canvas.is_opaque());
+            let mut conversion = None;
+            let resized = self.build_rgb(
+                source,
+                orientation,
+                metadata.clone(),
+                &formats,
+                &outputs,
+                settings.srgb,
+                &mut conversion,
+                &mut budget,
+            )?;
+            let (jobs, first) = self.finish(
+                resized,
+                conversion,
+                &formats,
+                &outputs,
+                settings,
+                &mut budget,
+            )?;
+            for job in &jobs {
+                if job.format == Format::WebP {
+                    let info = job.source.info();
+                    budget.claim(&[info.width, info.height, webp::ENCODER_MEMORY])?;
+                }
+            }
+            let mut work: Vec<_> = jobs.into_iter().zip(wanted).collect();
+            work.swap(0, first);
+            for (mut job, i) in work {
+                let info = job.source.info();
+                let size = (info.width, info.height);
+                let encoder = match encoders[i].take() {
+                    Some(Encoder::Waiting(writer)) => match job.format {
+                        Format::Gif => {
+                            Encoder::Gif(GifEncoder::new(writer, size, plays, self.dither)?)
+                        }
+                        Format::WebP => {
+                            let quality = (job.kind != Kind::Lossless).then_some(job.quality);
+                            let metadata = std::mem::take(&mut job.metadata);
+                            let encoder = WebpEncoder::new(writer, size, plays, quality, metadata)?;
+                            Encoder::WebP(encoder)
+                        }
+                        _ => {
+                            self.encode(job, writer)?;
+                            continue;
+                        }
+                    },
+                    Some(encoder) => encoder,
+                    None => unreachable!("only those with an encoder are wanted"),
+                };
+                let frame = Canvas::from_rows(&mut *job.source)?;
+                encoders[i] = Some(match encoder {
+                    Encoder::Gif(mut gif) => {
+                        gif.add(frame, delay)?;
+                        Encoder::Gif(gif)
+                    }
+                    Encoder::WebP(mut webp) => {
+                        webp.add(frame, delay)?;
+                        Encoder::WebP(webp)
+                    }
+                    waiting => waiting,
+                });
+            }
+        }
+        for encoder in encoders.into_iter().flatten() {
+            match encoder {
+                Encoder::Gif(gif) => gif.finish()?,
+                Encoder::WebP(webp) => webp.finish()?,
+                Encoder::Waiting(_) => {
+                    return Err(Error::Decode("there is no picture in it".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn formats(&self, outputs: &[Output], from: Format) -> Vec<Format> {
+        let wanted = |o: &Output| o.format.or(self.format).unwrap_or(from);
+        outputs.iter().map(wanted).collect()
+    }
+
+    fn quality_of(&self, output: &Output, format: Format) -> u8 {
+        let asked = output.quality.or(self.quality);
+        asked.unwrap_or(format.default_quality())
     }
 
     /// Looks for settings that are never possible.
@@ -991,7 +1213,7 @@ impl Pipeline {
         (width, height): (usize, usize),
         limits: Limits,
         budget: &mut Budget,
-    ) -> Result<Picture> {
+    ) -> Result<Canvas> {
         let mut output = Output::new().png();
         if let Some(share) = share {
             let side = |n: usize| ((n as f64 * f64::from(share)).round() as u32).max(1);
@@ -1005,23 +1227,7 @@ impl Pipeline {
         let mut source = jobs.remove(0).source;
         let info = source.info();
         budget.claim(&[info.width, info.height, 4 + overlay::MEMORY])?;
-        let mut pixels = Vec::with_capacity(info.width * info.height * 4);
-        for _ in 0..info.height {
-            let row = source.next_row()?;
-            match info.format {
-                PixelFormat::Luma => pixels.extend(row.iter().flat_map(|&v| [v, v, v, 255])),
-                PixelFormat::LumaA => {
-                    pixels.extend(row.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]));
-                }
-                PixelFormat::Rgba => pixels.extend_from_slice(row),
-                _ => pixels.extend(row.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])),
-            }
-        }
-        Ok(Picture {
-            width: info.width,
-            height: info.height,
-            pixels,
-        })
+        Canvas::from_rows(&mut *source)
     }
 
     /// Chains the stages up to, but not including, the encoders. Also returns
@@ -1035,19 +1241,15 @@ impl Pipeline {
         let srgb = settings.srgb;
         let mut budget = Budget::new(settings.limits);
         let from = sniff(&mut input)?;
-        let formats: Vec<Format> = outputs
-            .iter()
-            .map(|o| o.format.or(self.format).unwrap_or(from))
-            .collect();
-        let quality = |i: usize| {
-            let asked = outputs[i].quality.or(self.quality);
-            asked.unwrap_or(formats[i].default_quality())
+        let formats = self.formats(outputs, from);
+        let quality = |i: usize| self.quality_of(&outputs[i], formats[i]);
+        let needs_rgb = |i: usize| {
+            matches!(formats[i], Format::Png | Format::Gif)
+                || self.kind_of(&outputs[i]) == Kind::Lossless
         };
-        let needs_rgb =
-            |i: usize| formats[i] == Format::Png || self.kind_of(&outputs[i]) == Kind::Lossless;
         // What is left to do after resizing, if the colours are converted.
         let mut conversion = None;
-        let (sources, first, orientation, metadata) = match from {
+        let resized = match from {
             Format::Jpeg => {
                 // Colours that stay as they are can skip a trip through RGB.
                 let keep_ycbcr = !srgb && !(0..formats.len()).any(needs_rgb);
@@ -1114,6 +1316,19 @@ impl Pipeline {
                 };
                 (sources, first, orientation, metadata)
             }
+            Format::Gif => {
+                let first = GifFrames::new(input, false, &mut budget)?.first()?;
+                self.build_rgb(
+                    first,
+                    Orientation::default(),
+                    Metadata::default(),
+                    &formats,
+                    outputs,
+                    srgb,
+                    &mut conversion,
+                    &mut budget,
+                )?
+            }
             Format::Png => {
                 let deep = outputs.iter().any(|o| self.kind_of(o) == Kind::Deep);
                 let mut png = PngSource::new(input, self.keep_metadata, deep, &mut budget)?;
@@ -1159,11 +1374,42 @@ impl Pipeline {
                 )?
             }
         };
+        self.finish(
+            resized,
+            conversion,
+            &formats,
+            outputs,
+            settings,
+            &mut budget,
+        )
+    }
+
+    /// Adds the stages that come after resizing.
+    fn finish(
+        &self,
+        (sources, first, orientation, metadata): Resized,
+        conversion: Option<Conversion>,
+        formats: &[Format],
+        outputs: &[Output],
+        settings: Settings,
+        budget: &mut Budget,
+    ) -> Result<(Vec<Job>, usize)> {
+        let quality = |i: usize| self.quality_of(&outputs[i], formats[i]);
         let mut jobs = Vec::with_capacity(sources.len());
         for (i, (mut source, format)) in
             sources.into_iter().zip(formats.iter().copied()).enumerate()
         {
-            match &conversion {
+            // There is no place for a profile in it.
+            let own = if format == Format::Gif && conversion.is_none() {
+                match &metadata.profile {
+                    Some(profile) => Conversion::new(profile, source.info().format, budget)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let conversion = own.as_ref().or(conversion.as_ref());
+            match conversion {
                 None | Some(Conversion::None) => {}
                 Some(conversion) => source = Box::new(ToSrgb::new(source, conversion.clone())),
             }
@@ -1179,17 +1425,17 @@ impl Pipeline {
             }
             if let Some(sigma) = self.blur {
                 source = if source.info().format.has_alpha() {
-                    let blur = Blur::new(Premultiply::new(source), sigma, &mut budget)?;
+                    let blur = Blur::new(Premultiply::new(source), sigma, budget)?;
                     Box::new(Unpremultiply::new(blur))
                 } else {
-                    Box::new(Blur::new(source, sigma, &mut budget)?)
+                    Box::new(Blur::new(source, sigma, budget)?)
                 };
             }
             if let Some((sigma, amount)) = self.sharpen {
-                source = Box::new(Sharpen::new(source, sigma, amount, &mut budget)?);
+                source = Box::new(Sharpen::new(source, sigma, amount, budget)?);
             }
             if orientation != Orientation::default() {
-                source = Box::new(Orient::new(source, orientation, &mut budget)?);
+                source = Box::new(Orient::new(source, orientation, budget)?);
             }
             if self.adds_border(&outputs[i]) {
                 let sides = self.border_for(&outputs[i], source.info())?;
@@ -1199,15 +1445,14 @@ impl Pipeline {
                 let info = source.info();
                 let size = (info.width, info.height);
                 let image = &overlay.image;
-                let mut picture =
-                    image.picture(overlay.share, size, settings.limits, &mut budget)?;
+                let mut picture = image.picture(overlay.share, size, settings.limits, budget)?;
                 let profile = metadata.profile.as_ref();
                 let own = profile.filter(|p| {
                     let same = self.grayscale || profile::fits(p, info.format);
                     conversion.is_none() && same
                 });
                 if let Some(own) = own.filter(|p| profile::fits(p, PixelFormat::Rgb)) {
-                    srgb::from_srgb(own, &mut picture.pixels, &mut budget)?;
+                    srgb::from_srgb(own, &mut picture.pixels, budget)?;
                 }
                 source = Box::new(Compose::new(source, overlay, picture));
             }
@@ -1262,8 +1507,13 @@ impl Pipeline {
                 let each = avif::encoder_memory(info.format, quality(i));
                 budget.claim(&[info.width, info.height, each])?;
             }
+            if format == Format::Gif {
+                let info = source.info();
+                budget.claim(&[info.width, info.height, gif::ENCODER_MEMORY])?;
+                budget.claim(&[palette::Histogram::MEMORY + (1 << 20)])?;
+            }
             if format == Format::Png {
-                png::claim_encoder(source.info(), kind.for_png(self.dither), &mut budget)?;
+                png::claim_encoder(source.info(), kind.for_png(self.dither), budget)?;
             }
             jobs.push(Job {
                 source,
@@ -1445,10 +1695,12 @@ fn format_of(path: &Path) -> Result<Option<Format>> {
         Ok(Some(Format::Jpeg))
     } else if e.eq_ignore_ascii_case("webp") {
         Ok(Some(Format::WebP))
+    } else if e.eq_ignore_ascii_case("gif") {
+        Ok(Some(Format::Gif))
     } else {
         Err(Error::InvalidArgument(format!(
             "cannot tell the output format from the extension {e:?}; \
-             use .jpg, .jpeg, .png or .webp, or call jpeg(), png() or webp()"
+             use .jpg, .jpeg, .png, .webp or .gif, or call jpeg() or another format"
         )))
     }
 }
@@ -1474,10 +1726,12 @@ fn sniff<R: Read + Seek>(input: &mut R) -> Result<Format> {
         Ok(Format::Jpeg)
     } else if magic.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(Format::Png)
+    } else if magic.starts_with(b"GIF87a") || magic.starts_with(b"GIF89a") {
+        Ok(Format::Gif)
     } else if magic.starts_with(b"RIFF") && magic.get(8..12) == Some(b"WEBP") {
         Ok(Format::WebP)
     } else {
-        Err(Error::Decode("not a JPEG, PNG or WebP file".into()))
+        Err(Error::Decode("not a JPEG, PNG, WebP or GIF file".into()))
     }
 }
 

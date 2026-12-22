@@ -18,6 +18,7 @@ impl Default for Limits {
 
 /// Tracks memory against the limits. Every buffer that grows with the image
 /// is claimed here before it is allocated.
+#[derive(Clone)]
 pub(crate) struct Budget {
     limits: Limits,
     used: u64,
@@ -36,6 +37,17 @@ impl Budget {
         if (width as u64).saturating_mul(height as u64) > max {
             return Err(Error::LimitExceeded(format!(
                 "{width}x{height} is over the limit of {max} pixels"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The same for a number of pixels in all, such as those of an animation.
+    pub(crate) fn check_pixels(&self, pixels: u64) -> Result<()> {
+        let max = self.limits.max_pixels;
+        if pixels > max {
+            return Err(Error::LimitExceeded(format!(
+                "{pixels} pixels in all frames are over the limit of {max}"
             )));
         }
         Ok(())

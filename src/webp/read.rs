@@ -11,21 +11,21 @@ use crate::profile;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Error, Result};
 
-fn damaged(what: &str) -> Error {
+pub(super) fn damaged(what: &str) -> Error {
     Error::Decode(format!("damaged WebP: {what}"))
 }
 
 /// Where a chunk's content is in the file.
 #[derive(Clone, Copy, Debug)]
-struct Chunk {
-    name: [u8; 4],
+pub(super) struct Chunk {
+    pub name: [u8; 4],
     start: u64,
     len: u64,
 }
 
 impl Chunk {
     /// The chunk at the current position, or `None` at the end of the file.
-    fn next(input: &mut (impl BufRead + Seek)) -> Result<Option<Self>> {
+    pub(super) fn next(input: &mut (impl BufRead + Seek)) -> Result<Option<Self>> {
         let mut header = Vec::new();
         input.by_ref().take(8).read_to_end(&mut header)?;
         let Some(&[a, b, c, d, ref len @ ..]) = header.first_chunk::<8>() else {
@@ -39,12 +39,12 @@ impl Chunk {
     }
 
     /// Where the one after it starts.
-    fn end(&self) -> u64 {
+    pub(super) fn end(&self) -> u64 {
         self.start + self.len + self.len % 2
     }
 
     /// Up to `max` bytes from the start of its content.
-    fn read(&self, input: &mut (impl BufRead + Seek), max: u64) -> Result<Vec<u8>> {
+    pub(super) fn read(&self, input: &mut (impl BufRead + Seek), max: u64) -> Result<Vec<u8>> {
         input.seek(SeekFrom::Start(self.start))?;
         let mut data = Vec::new();
         input.take(self.len.min(max)).read_to_end(&mut data)?;
@@ -66,12 +66,12 @@ impl Chunk {
 
 /// The picture, or the first frame of an animation.
 #[derive(Default)]
-struct Frame {
+pub(super) struct Frame {
     /// The top left corner.
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
     image: Option<Chunk>,
     alpha: Option<Chunk>,
     /// For lossless ones, which have no `alpha`.
@@ -79,6 +79,31 @@ struct Frame {
 }
 
 impl Frame {
+    /// One frame of an animation.
+    pub(super) fn from_animation(chunk: Chunk, input: &mut (impl BufRead + Seek)) -> Result<Self> {
+        let data = chunk.read(input, 16)?;
+        if data.len() < 16 {
+            return Err(damaged("the animation is cut off"));
+        }
+        let mut frame = Self {
+            x: number(&data[..3]) * 2,
+            y: number(&data[3..6]) * 2,
+            ..Self::default()
+        };
+        let stated = (number(&data[6..9]) + 1, number(&data[9..12]) + 1);
+        let end = chunk.start + chunk.len;
+        while let Some(part) = Chunk::next(input)?.filter(|c| c.end() <= end + 1) {
+            if frame.add(part, input)? {
+                break;
+            }
+            input.seek(SeekFrom::Start(part.end()))?;
+        }
+        if frame.image.is_none() || stated != (frame.width, frame.height) {
+            return Err(damaged("invalid frame"));
+        }
+        Ok(frame)
+    }
+
     /// Notes a chunk if it is a part of the frame. Returns whether it is complete.
     fn add(&mut self, chunk: Chunk, input: &mut (impl BufRead + Seek)) -> Result<bool> {
         match &chunk.name {
@@ -156,22 +181,7 @@ impl File {
                     xmp = Some(chunk.read(input, u64::MAX)?);
                 }
                 b"ANMF" if animated && frame.image.is_none() => {
-                    let data = chunk.read(input, 16)?;
-                    if data.len() < 16 {
-                        return Err(damaged("the animation is cut off"));
-                    }
-                    (frame.x, frame.y) = (number(&data[..3]) * 2, number(&data[3..6]) * 2);
-                    let stated = (number(&data[6..9]) + 1, number(&data[9..12]) + 1);
-                    let end = chunk.start + chunk.len;
-                    while let Some(part) = Chunk::next(input)?.filter(|c| c.end() <= end + 1) {
-                        if frame.add(part, input)? {
-                            break;
-                        }
-                        input.seek(SeekFrom::Start(part.end()))?;
-                    }
-                    if frame.image.is_none() || stated != (frame.width, frame.height) {
-                        return Err(damaged("invalid first frame"));
-                    }
+                    frame = Frame::from_animation(chunk, input)?;
                 }
                 _ if !animated && frame.image.is_none() => {
                     frame.add(chunk, input)?;
@@ -224,37 +234,31 @@ impl File {
     }
 }
 
-fn number(bytes: &[u8]) -> usize {
+impl File {
+    pub(super) fn take_metadata(&mut self) -> Metadata {
+        std::mem::take(&mut self.metadata)
+    }
+}
+
+pub(super) fn number(bytes: &[u8]) -> usize {
     bytes.iter().rev().fold(0, |n, &b| n << 8 | usize::from(b))
 }
 
-enum Picture {
+pub(super) enum Picture {
     Lossy(Box<LossyDecoder>, Option<Alpha>),
     Lossless(Box<LosslessDecoder>),
 }
 
-/// Decodes a WebP file row by row.
-pub(crate) struct WebpSource {
-    file: File,
-    picture: Picture,
-    y: usize,
-    row: Vec<u8>,
-}
-
-impl WebpSource {
-    pub(crate) fn new(
-        mut input: impl BufRead + Seek,
-        want_xmp: bool,
+impl Picture {
+    pub(super) fn open(
+        frame: &Frame,
+        input: &mut (impl BufRead + Seek),
         budget: &mut Budget,
     ) -> Result<Self> {
-        let file = File::read(&mut input, want_xmp)?;
-        let ImageInfo { width, height, .. } = file.info;
-        budget.check_size(width, height)?;
-        let frame = &file.frame;
         let size = (frame.width, frame.height);
         let image = frame.image.expect("it was checked for a picture");
-        let mut data = image.read_all(&mut input, budget)?;
-        let picture = if image.name == *b"VP8L" {
+        let mut data = image.read_all(input, budget)?;
+        Ok(if image.name == *b"VP8L" {
             budget.claim(&[size.0, LosslessDecoder::MEMORY])?;
             data.drain(..5);
             Picture::Lossless(Box::new(LosslessDecoder::new(data, size, budget)?))
@@ -263,51 +267,21 @@ impl WebpSource {
             let decoder = LossyDecoder::new(data)?;
             debug_assert_eq!(decoder.size(), size);
             let alpha = match &frame.alpha {
-                Some(chunk) => Some(Alpha::new(
-                    chunk.read_all(&mut input, budget)?,
-                    size,
-                    budget,
-                )?),
+                Some(chunk) => Some(Alpha::new(chunk.read_all(input, budget)?, size, budget)?),
                 None => None,
             };
             Picture::Lossy(Box::new(decoder), alpha)
-        };
-        budget.claim(&[file.info.row_len()])?;
-        Ok(Self {
-            row: vec![0; file.info.row_len()],
-            file,
-            picture,
-            y: 0,
         })
     }
 
-    pub(crate) fn orientation(&self) -> Orientation {
-        self.file.orientation
-    }
-
-    /// Not checked.
-    pub(crate) fn take_metadata(&mut self) -> Metadata {
-        std::mem::take(&mut self.file.metadata)
-    }
-}
-
-impl RowSource for WebpSource {
-    fn info(&self) -> ImageInfo {
-        self.file.info
-    }
-
-    fn next_row(&mut self) -> Result<&[u8]> {
-        let frame = &self.file.frame;
-        let channels = self.file.info.format.channels();
-        let y = self.y;
-        self.y += 1;
-        // An animation can start with a frame that leaves some of it empty.
-        if y < frame.y || y >= frame.y + frame.height {
-            self.row.fill(0);
-            return Ok(&self.row);
-        }
-        let row = &mut self.row[frame.x * channels..][..frame.width * channels];
-        match &mut self.picture {
+    /// Fills a row of the frame, with 3 or 4 channels.
+    pub(super) fn next_row(
+        &mut self,
+        frame: &Frame,
+        row: &mut [u8],
+        channels: usize,
+    ) -> Result<()> {
+        match self {
             Picture::Lossy(decoder, alpha) => {
                 decoder.next_row(row, channels)?;
                 if let Some(alpha) = alpha {
@@ -334,6 +308,64 @@ impl RowSource for WebpSource {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+/// Decodes a WebP file row by row.
+pub(crate) struct WebpSource {
+    file: File,
+    picture: Picture,
+    y: usize,
+    row: Vec<u8>,
+}
+
+impl WebpSource {
+    pub(crate) fn new(
+        mut input: impl BufRead + Seek,
+        want_xmp: bool,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let file = File::read(&mut input, want_xmp)?;
+        let ImageInfo { width, height, .. } = file.info;
+        budget.check_size(width, height)?;
+        let picture = Picture::open(&file.frame, &mut input, budget)?;
+        budget.claim(&[file.info.row_len()])?;
+        Ok(Self {
+            row: vec![0; file.info.row_len()],
+            file,
+            picture,
+            y: 0,
+        })
+    }
+
+    pub(crate) fn orientation(&self) -> Orientation {
+        self.file.orientation
+    }
+
+    /// Not checked.
+    pub(crate) fn take_metadata(&mut self) -> Metadata {
+        self.file.take_metadata()
+    }
+}
+
+impl RowSource for WebpSource {
+    fn info(&self) -> ImageInfo {
+        self.file.info
+    }
+
+    fn next_row(&mut self) -> Result<&[u8]> {
+        let frame = &self.file.frame;
+        let channels = self.file.info.format.channels();
+        let y = self.y;
+        self.y += 1;
+        // An animation can start with a frame that leaves some of it empty.
+        if y < frame.y || y >= frame.y + frame.height {
+            self.row.fill(0);
+            return Ok(&self.row);
+        }
+        let row = &mut self.row[frame.x * channels..][..frame.width * channels];
+        self.picture.next_row(frame, row, channels)?;
         Ok(&self.row)
     }
 }
@@ -344,7 +376,7 @@ enum AlphaData {
 }
 
 /// The transparency of a lossy picture.
-struct Alpha {
+pub(super) struct Alpha {
     data: AlphaData,
     /// What is stored: 0 for the values, or their difference to 1 the left, 2 the
     /// one above and 3 a mix of both.
