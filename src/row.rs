@@ -1,12 +1,17 @@
 use crate::Result;
 
-/// Layout of one interleaved 8-bit row.
+/// Layout of one interleaved row, with 8 bits per sample unless it says 16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PixelFormat {
     Luma,
     LumaA,
     Rgb,
     Rgba,
+    /// 16 bits in the byte order of the machine. See [`crate::deep`].
+    Luma16,
+    LumaA16,
+    Rgb16,
+    Rgba16,
     /// Stored the way JPEG files do it, where 255 means no ink. Only used on the
     /// way to RGB.
     Cmyk,
@@ -20,15 +25,42 @@ pub(crate) enum PixelFormat {
 impl PixelFormat {
     pub(crate) fn channels(self) -> usize {
         match self {
-            PixelFormat::Luma => 1,
-            PixelFormat::LumaA => 2,
-            PixelFormat::Rgb | PixelFormat::YCbCr | PixelFormat::YCbCrRepeated => 3,
-            PixelFormat::Rgba | PixelFormat::Cmyk => 4,
+            PixelFormat::Luma | PixelFormat::Luma16 => 1,
+            PixelFormat::LumaA | PixelFormat::LumaA16 => 2,
+            PixelFormat::Rgb
+            | PixelFormat::Rgb16
+            | PixelFormat::YCbCr
+            | PixelFormat::YCbCrRepeated => 3,
+            PixelFormat::Rgba | PixelFormat::Rgba16 | PixelFormat::Cmyk => 4,
         }
     }
 
     pub(crate) fn has_alpha(self) -> bool {
-        matches!(self, PixelFormat::LumaA | PixelFormat::Rgba)
+        matches!(self.narrow(), PixelFormat::LumaA | PixelFormat::Rgba)
+    }
+
+    pub(crate) fn is_gray(self) -> bool {
+        matches!(self.narrow(), PixelFormat::Luma | PixelFormat::LumaA)
+    }
+
+    pub(crate) fn is_deep(self) -> bool {
+        self.narrow() != self
+    }
+
+    /// The same with 8 bits per sample.
+    pub(crate) fn narrow(self) -> Self {
+        match self {
+            PixelFormat::Luma16 => PixelFormat::Luma,
+            PixelFormat::LumaA16 => PixelFormat::LumaA,
+            PixelFormat::Rgb16 => PixelFormat::Rgb,
+            PixelFormat::Rgba16 => PixelFormat::Rgba,
+            other => other,
+        }
+    }
+
+    /// Bytes per pixel.
+    pub(crate) fn bytes(self) -> usize {
+        self.channels() * if self.is_deep() { 2 } else { 1 }
     }
 }
 
@@ -41,7 +73,7 @@ pub(crate) struct ImageInfo {
 
 impl ImageInfo {
     pub(crate) fn row_len(&self) -> usize {
-        self.width * self.format.channels()
+        self.width * self.format.bytes()
     }
 }
 

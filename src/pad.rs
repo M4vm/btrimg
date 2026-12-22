@@ -30,13 +30,18 @@ impl<S: RowSource> Pad<S> {
         debug_assert!(from.format != PixelFormat::YCbCrRepeated);
         let [r, g, b] = background;
         let (format, colour): (PixelFormat, Vec<u8>) = match from.format {
+            PixelFormat::Luma16 if r == g && g == b => (from.format, vec![r; 2]),
+            // The same byte twice is the same share of the maximum.
+            PixelFormat::Luma16 | PixelFormat::Rgb16 => {
+                (PixelFormat::Rgb16, [r, r, g, g, b, b].into())
+            }
             PixelFormat::Luma if r == g && g == b => (from.format, vec![r]),
             PixelFormat::Luma => (PixelFormat::Rgb, background.into()),
             PixelFormat::YCbCr => (
                 from.format,
                 crate::jpeg_out::rgb_to_ycbcr(background).into(),
             ),
-            format if format.has_alpha() => (format, vec![0; format.channels()]),
+            format if format.has_alpha() => (format, vec![0; format.bytes()]),
             format => (format, background.into()),
         };
         let info = ImageInfo {
@@ -68,14 +73,17 @@ impl<S: RowSource> RowSource for Pad<S> {
             return Ok(&self.empty);
         }
         let from = self.source.info();
-        let channels = self.info.format.channels();
-        let out = &mut self.row[self.sides.left * channels..][..from.width * channels];
+        let bytes = self.info.format.bytes();
+        let out = &mut self.row[self.sides.left * bytes..][..from.width * bytes];
         let row = self.source.next_row()?;
         if from.format == self.info.format {
             out.copy_from_slice(row);
         } else {
-            for (out, &v) in out.chunks_exact_mut(channels).zip(row) {
-                out.fill(v);
+            // Gray that became RGB.
+            let gray = from.format.bytes();
+            for (out, v) in out.chunks_exact_mut(bytes).zip(row.chunks_exact(gray)) {
+                out.chunks_exact_mut(gray)
+                    .for_each(|c| c.copy_from_slice(v));
             }
         }
         Ok(&self.row)

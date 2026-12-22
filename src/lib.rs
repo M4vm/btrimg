@@ -75,6 +75,7 @@ mod alpha;
 mod baseline;
 mod buffered;
 mod crop;
+mod deep;
 mod error;
 mod idct;
 mod jpeg;
@@ -84,6 +85,7 @@ mod metadata;
 mod orient;
 mod overlay;
 mod pad;
+mod palette;
 mod png;
 mod profile;
 mod reader;
@@ -103,6 +105,7 @@ use zune_core::bytestream::ZCursor;
 
 use alpha::{Flatten, Premultiply, Unpremultiply};
 use crop::{Crop, Rect};
+use deep::Narrow;
 pub use error::{Error, Result};
 use jpeg::{JpegSource, Target, ToRgb};
 use limits::{Budget, Limits};
@@ -172,6 +175,27 @@ pub struct Info {
     pub has_alpha: bool,
 }
 
+/// How to use a format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Plain,
+    /// 16 bits per sample.
+    Deep,
+    /// At most this many colours.
+    Palette(u16),
+}
+
+impl Kind {
+    fn for_png(self, dither: bool) -> png::Kind {
+        match self {
+            Kind::Plain => png::Kind::Plain,
+            Kind::Deep => png::Kind::Deep,
+            Kind::Palette(colours) => png::Kind::Palette(colours, dither),
+        }
+    }
+}
+
 /// One of several images to make from the same input. See
 /// [`Pipeline::to_bytes_many`].
 ///
@@ -181,6 +205,8 @@ pub struct Info {
 pub struct Output {
     resize: Option<(u32, u32, Fit)>,
     format: Option<Format>,
+    /// Goes with the format.
+    kind: Kind,
     quality: Option<u8>,
 }
 
@@ -199,6 +225,7 @@ impl Output {
     /// Write JPEG with the given quality, from 1 to 100.
     pub fn jpeg(mut self, quality: u8) -> Self {
         self.format = Some(Format::Jpeg);
+        self.kind = Kind::Plain;
         self.quality = Some(quality);
         self
     }
@@ -206,12 +233,28 @@ impl Output {
     /// Write PNG.
     pub fn png(mut self) -> Self {
         self.format = Some(Format::Png);
+        self.kind = Kind::Plain;
+        self
+    }
+
+    /// Write PNG with 16 bits per channel. See [`Pipeline::png16`].
+    pub fn png16(mut self) -> Self {
+        self.format = Some(Format::Png);
+        self.kind = Kind::Deep;
+        self
+    }
+
+    /// Write PNG with a palette. See [`Pipeline::png_palette`].
+    pub fn png_palette(mut self, colours: u16) -> Self {
+        self.format = Some(Format::Png);
+        self.kind = Kind::Palette(colours);
         self
     }
 
     /// Write WebP with the given quality, from 1 to 100.
     pub fn webp(mut self, quality: u8) -> Self {
         self.format = Some(Format::WebP);
+        self.kind = Kind::Plain;
         self.quality = Some(quality);
         self
     }
@@ -233,6 +276,7 @@ struct Job {
     source: Box<dyn RowSource>,
     format: Format,
     quality: u8,
+    kind: Kind,
     metadata: Metadata,
 }
 
@@ -268,6 +312,8 @@ pub struct Pipeline {
     enlarge: bool,
     background: [u8; 3],
     format: Option<Format>,
+    kind: Kind,
+    dither: bool,
     quality: u8,
     limits: Limits,
 }
@@ -309,6 +355,8 @@ impl Pipeline {
             enlarge: true,
             background: [255; 3],
             format: None,
+            kind: Kind::Plain,
+            dither: true,
             quality: 80,
             limits: Limits::default(),
         }
@@ -478,13 +526,49 @@ impl Pipeline {
     /// format. The quality is then 80.
     pub fn jpeg(mut self, quality: u8) -> Self {
         self.format = Some(Format::Jpeg);
+        self.kind = Kind::Plain;
         self.quality = quality;
         self
     }
 
-    /// Write PNG.
+    /// Write PNG with 8 bits per channel.
     pub fn png(mut self) -> Self {
         self.format = Some(Format::Png);
+        self.kind = Kind::Plain;
+        self
+    }
+
+    /// Write PNG with 16 bits per channel, for further editing or scientific
+    /// images. Files are several times as large.
+    ///
+    /// If the input is a PNG with 16 bits too, all steps keep that precision. Other
+    /// inputs have only 8 bits, which are widened at the end.
+    pub fn png16(mut self) -> Self {
+        self.format = Some(Format::Png);
+        self.kind = Kind::Deep;
+        self
+    }
+
+    /// Write PNG with a palette of at most this many colours, from 2 to 256.
+    ///
+    /// This is good for graphics and screenshots, where the file is often a
+    /// fraction of the size. Images with no more colours than that stay exactly the
+    /// same. In others, colours are replaced by similar ones, see
+    /// [`dither`](Self::dither). Photos are better off as JPEG or WebP.
+    ///
+    /// The colours have to be chosen before writing can start, so this holds the
+    /// whole output in memory.
+    pub fn png_palette(mut self, colours: u16) -> Self {
+        self.format = Some(Format::Png);
+        self.kind = Kind::Palette(colours);
+        self
+    }
+
+    /// Whether to mix colours that are not in the palette from dots of those that
+    /// are. On by default. Without it, smooth areas can show steps, but the file is
+    /// smaller. It only matters for [`png_palette`](Self::png_palette).
+    pub fn dither(mut self, on: bool) -> Self {
+        self.dither = on;
         self
     }
 
@@ -496,6 +580,7 @@ impl Pipeline {
     /// side.
     pub fn webp(mut self, quality: u8) -> Self {
         self.format = Some(Format::WebP);
+        self.kind = Kind::Plain;
         self.quality = quality;
         self
     }
@@ -555,7 +640,7 @@ impl Pipeline {
                     max_pixels: u64::MAX,
                     max_memory: u64::MAX,
                 });
-                let png = PngSource::new(input, false, &mut unlimited)?;
+                let png = PngSource::new(input, false, false, &mut unlimited)?;
                 let info = png.info();
                 let has_alpha = info.format.has_alpha();
                 (info.width, info.height, png.orientation(), has_alpha)
@@ -709,6 +794,12 @@ impl Pipeline {
                 "the quality must be 1 to 100".into(),
             ));
         }
+        let mut kinds = outputs.iter().map(|o| self.kind_of(o));
+        if kinds.any(|k| matches!(k, Kind::Palette(n) if !(2..=256).contains(&n))) {
+            return Err(Error::InvalidArgument(
+                "a palette must have 2 to 256 colours".into(),
+            ));
+        }
         self.check()?;
         let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
         let settings = Settings {
@@ -726,7 +817,10 @@ impl Pipeline {
                 Format::Jpeg => {
                     jpeg_out::encode(job.source, job.quality, job.metadata, &mut writer)?
                 }
-                Format::Png => png::encode(job.source, job.metadata, &mut writer)?,
+                Format::Png => {
+                    let kind = job.kind.for_png(self.dither);
+                    png::encode(job.source, kind, job.metadata, &mut writer)?
+                }
                 Format::WebP => webp::encode(job.source, job.quality, job.metadata, &mut writer)?,
             }
             writer.flush()?;
@@ -881,7 +975,8 @@ impl Pipeline {
                 (sources, first, orientation, metadata)
             }
             Format::Png => {
-                let mut png = PngSource::new(input, self.keep_metadata, &mut budget)?;
+                let deep = outputs.iter().any(|o| self.kind_of(o) == Kind::Deep);
+                let mut png = PngSource::new(input, self.keep_metadata, deep, &mut budget)?;
                 let (orientation, metadata) = (png.orientation(), png.take_metadata());
                 self.build_rgb(
                     png,
@@ -914,6 +1009,10 @@ impl Pipeline {
             match &conversion {
                 None | Some(Conversion::None) => {}
                 Some(conversion) => source = Box::new(ToSrgb::new(source, conversion.clone())),
+            }
+            let kind = self.kind_of(&outputs[i]);
+            if source.info().format.is_deep() && kind != Kind::Deep {
+                source = Box::new(Narrow::new(source));
             }
             if format == Format::Jpeg && source.info().format.has_alpha() {
                 source = Box::new(Flatten::new(source, self.background));
@@ -967,9 +1066,13 @@ impl Pipeline {
                 let each = webp::encoder_memory(info.format);
                 budget.claim(&[info.width, info.height, each])?;
             }
+            if format == Format::Png {
+                png::claim_encoder(source.info(), kind.for_png(self.dither), &mut budget)?;
+            }
             jobs.push(Job {
                 source,
                 format,
+                kind,
                 quality: quality(i),
                 metadata: kept,
             });
@@ -1013,6 +1116,14 @@ impl Pipeline {
     /// The same, with what was asked for on top.
     fn wanted_turn(&self, stored: Orientation) -> Orientation {
         self.wanted_orientation(stored).then(self.turn)
+    }
+
+    fn kind_of(&self, output: &Output) -> Kind {
+        if output.format.is_some() {
+            output.kind
+        } else {
+            self.kind
+        }
     }
 
     fn adds_border(&self, output: &Output) -> bool {
@@ -1098,8 +1209,10 @@ impl Pipeline {
         if (rect.width, rect.height) != (info.width, info.height) {
             source = Box::new(Crop::new(source, rect));
         }
-        // A background in sRGB has to wait until the image is too.
-        let background = |to| (to == Format::Jpeg && !srgb).then_some(self.background);
+        // A background in sRGB has to wait until the image is too, and one in 8 bits
+        // as well.
+        let background =
+            |to| (to == Format::Jpeg && !srgb && !info.format.is_deep()).then_some(self.background);
         if plans.len() > 1 {
             let wants: Vec<Want> = plans
                 .into_iter()

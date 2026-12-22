@@ -160,6 +160,44 @@ fn scale(a: u8, b: u8) -> u8 {
     ((u32::from(a) * u32::from(b) + 127) / 255) as u8
 }
 
+/// A number in a row.
+trait Sample {
+    const BYTES: usize;
+    const MAX: u64;
+    /// The same share of the maximum.
+    fn from_byte(v: u8) -> u64;
+    fn get(row: &[u8]) -> u64;
+    fn put(row: &mut [u8], v: u64);
+}
+
+impl Sample for u8 {
+    const BYTES: usize = 1;
+    const MAX: u64 = 255;
+    fn from_byte(v: u8) -> u64 {
+        v.into()
+    }
+    fn get(row: &[u8]) -> u64 {
+        row[0].into()
+    }
+    fn put(row: &mut [u8], v: u64) {
+        row[0] = v as u8;
+    }
+}
+
+impl Sample for u16 {
+    const BYTES: usize = 2;
+    const MAX: u64 = 65535;
+    fn from_byte(v: u8) -> u64 {
+        u64::from(v) * 257
+    }
+    fn get(row: &[u8]) -> u64 {
+        u16::from_ne_bytes([row[0], row[1]]).into()
+    }
+    fn put(row: &mut [u8], v: u64) {
+        row.copy_from_slice(&(v as u16).to_ne_bytes());
+    }
+}
+
 impl<S: RowSource> Compose<S> {
     /// `source` must not have repeated colour samples or ink. The colours of
     /// `picture` have to mean the same as those of `source`.
@@ -174,10 +212,12 @@ impl<S: RowSource> Compose<S> {
         let format = match from.format {
             PixelFormat::Luma if !is_gray => PixelFormat::Rgb,
             PixelFormat::LumaA if !is_gray => PixelFormat::Rgba,
+            PixelFormat::Luma16 if !is_gray => PixelFormat::Rgb16,
+            PixelFormat::LumaA16 if !is_gray => PixelFormat::Rgba16,
             format => format,
         };
         let colours = match format {
-            PixelFormat::Luma | PixelFormat::LumaA => pixels().map(|p| p[0]).collect(),
+            f if f.is_gray() => pixels().map(|p| p[0]).collect(),
             PixelFormat::YCbCr => pixels()
                 .flat_map(|p| rgb_to_ycbcr([p[0], p[1], p[2]]))
                 .collect(),
@@ -200,8 +240,16 @@ impl<S: RowSource> Compose<S> {
         }
     }
 
+    fn blend_any(&mut self, x: i64, y: usize) {
+        if self.info.format.is_deep() {
+            self.blend::<u16>(x, y);
+        } else {
+            self.blend::<u8>(x, y);
+        }
+    }
+
     /// Blends row `y` of the picture with its left side at `x`.
-    fn blend(&mut self, x: i64, y: usize) {
+    fn blend<T: Sample>(&mut self, x: i64, y: usize) {
         let has_alpha = self.info.format.has_alpha();
         let channels = self.info.format.channels();
         let colours = channels - usize::from(has_alpha);
@@ -212,27 +260,28 @@ impl<S: RowSource> Compose<S> {
         let top = self.colours[(start + from) * colours..(start + to) * colours]
             .chunks_exact(colours)
             .zip(&self.alpha[start + from..start + to]);
-        let at = (x + from as i64) as usize * channels;
-        for (below, (top, &alpha)) in self.row[at..].chunks_exact_mut(channels).zip(top) {
+        let bytes = channels * T::BYTES;
+        let at = (x + from as i64) as usize * bytes;
+        for (below, (top, &alpha)) in self.row[at..].chunks_exact_mut(bytes).zip(top) {
             if alpha == 0 {
                 continue;
             }
-            let a = u32::from(alpha);
-            let (below, below_alpha) = below.split_at_mut(colours);
-            // The share of the picture below, and the sum, times 255.
-            let (rest, sum) = match below_alpha.first() {
-                Some(&b) => {
-                    let rest = u32::from(b) * (255 - a);
-                    (rest, a * 255 + rest)
-                }
-                None => ((255 - a) * 255, 255 * 255),
+            let max = T::MAX;
+            let a = T::from_byte(alpha);
+            let (below, below_alpha) = below.split_at_mut(colours * T::BYTES);
+            // The share of the picture below, and the sum, times the maximum.
+            let (rest, sum) = if has_alpha {
+                let rest = T::get(below_alpha) * (max - a);
+                (rest, a * max + rest)
+            } else {
+                ((max - a) * max, max * max)
             };
-            for (b, &t) in below.iter_mut().zip(top) {
-                let mixed = u32::from(t) * a * 255 + u32::from(*b) * rest;
-                *b = ((mixed + sum / 2) / sum) as u8;
+            for (b, &t) in below.chunks_exact_mut(T::BYTES).zip(top) {
+                let mixed = T::from_byte(t) * a * max + T::get(b) * rest;
+                T::put(b, (mixed + sum / 2) / sum);
             }
-            if let Some(b) = below_alpha.first_mut() {
-                *b = ((sum + 127) / 255) as u8;
+            if has_alpha {
+                T::put(below_alpha, (sum + max / 2) / max);
             }
         }
     }
@@ -247,14 +296,16 @@ impl<S: RowSource> RowSource for Compose<S> {
         let from = self.source.info().format;
         let row = self.source.next_row()?;
         match (from, self.info.format) {
-            (PixelFormat::Luma, PixelFormat::Rgb) => {
-                for (out, &v) in self.row.chunks_exact_mut(3).zip(row) {
-                    out.fill(v);
-                }
-            }
-            (PixelFormat::LumaA, PixelFormat::Rgba) => {
-                for (out, p) in self.row.chunks_exact_mut(4).zip(row.chunks_exact(2)) {
-                    out.copy_from_slice(&[p[0], p[0], p[0], p[1]]);
+            (from, to) if from != to => {
+                // Gray becomes three equal colours. Alpha stays at the end.
+                let (gray, colour) = (from.bytes(), to.bytes());
+                let pixels = self.row.chunks_exact_mut(colour);
+                for (out, p) in pixels.zip(row.chunks_exact(gray)) {
+                    let one = gray / from.channels();
+                    for i in 0..3 {
+                        out[i * one..][..one].copy_from_slice(&p[..one]);
+                    }
+                    out[3 * one..].copy_from_slice(&p[one..]);
                 }
             }
             _ => self.row.copy_from_slice(row),
@@ -266,11 +317,11 @@ impl<S: RowSource> RowSource for Compose<S> {
             let y = y.rem_euclid(height) as usize;
             let mut x = self.corner.0.rem_euclid(width) - width;
             while x < self.info.width as i64 {
-                self.blend(x, y);
+                self.blend_any(x, y);
                 x += width;
             }
         } else if (0..height).contains(&y) {
-            self.blend(self.corner.0, y as usize);
+            self.blend_any(self.corner.0, y as usize);
         }
         Ok(&self.row)
     }

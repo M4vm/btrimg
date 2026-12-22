@@ -8,8 +8,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::alpha::{flat_format, flatten, premultiply, Unpremultiply};
+use crate::deep::AnyScaler;
 use crate::limits::Budget;
-use crate::resize::{Queue, Scaler, Window};
+use crate::resize::{Queue, Window};
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::Result;
 
@@ -32,7 +33,7 @@ enum Prepare {
 
 struct Branch {
     prepare: Prepare,
-    scaler: Option<Scaler>,
+    scaler: Option<AnyScaler>,
     rows: Queue,
 }
 
@@ -56,7 +57,7 @@ impl Shared {
                 Prepare::Premultiply => {
                     self.prepared.clear();
                     self.prepared.extend_from_slice(row);
-                    premultiply(&mut self.prepared, self.format.channels());
+                    premultiply(&mut self.prepared, self.format);
                     &self.prepared[..]
                 }
                 Prepare::Flatten(background) => {
@@ -120,8 +121,8 @@ pub(crate) fn split(
         };
         let (scaler, width, height) = match want.resize {
             Some((windows, width, height)) => {
-                let channels = format.channels();
-                let scaler = Scaler::new(from.width, channels, windows, width, height, budget)?;
+                let from = ImageInfo { format, ..from };
+                let scaler = AnyScaler::new(from, windows, width, height, budget)?;
                 (Some(scaler), width, height)
             }
             None => (None, from.width, from.height),

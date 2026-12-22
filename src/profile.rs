@@ -19,10 +19,7 @@ pub(crate) const MAX_LEN: usize = 4 << 20;
 /// Whether `profile` is sound and describes the kind of pixels in `format`.
 /// CMYK profiles, for one, stop applying once the pixels are RGB.
 pub(crate) fn fits(profile: &[u8], format: PixelFormat) -> bool {
-    let space = match format {
-        PixelFormat::Luma | PixelFormat::LumaA => b"GRAY",
-        _ => b"RGB ",
-    };
+    let space = if format.is_gray() { b"GRAY" } else { b"RGB " };
     let stated = profile.first_chunk().map(|n| u32::from_be_bytes(*n));
     (128..=MAX_LEN).contains(&profile.len())
         && stated.is_some_and(|n| n as usize <= profile.len())
@@ -77,7 +74,7 @@ impl PngColours {
     /// The profile to use, not checked if it is from the file. `None` stands for
     /// sRGB. Other formats have no such chunks, so they are turned into a profile.
     pub(crate) fn into_profile(self, format: PixelFormat) -> Option<Vec<u8>> {
-        let gray = matches!(format, PixelFormat::Luma | PixelFormat::LumaA);
+        let gray = format.is_gray();
         // The order is from the PNG specification.
         if let Some(code) = self.code {
             // The same as sRGB.

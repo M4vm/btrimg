@@ -43,8 +43,8 @@ impl<S: RowSource> RowSource for Crop<S> {
             }
             self.skipped = true;
         }
-        let channels = self.source.info().format.channels();
+        let bytes = self.source.info().format.bytes();
         let row = self.source.next_row()?;
-        Ok(&row[self.rect.x * channels..][..self.rect.width * channels])
+        Ok(&row[self.rect.x * bytes..][..self.rect.width * bytes])
     }
 }

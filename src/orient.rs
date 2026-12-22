@@ -159,14 +159,14 @@ impl<S: RowSource> RowSource for Orient<S> {
             flip_x,
             flip_y,
         } = self.orientation;
-        let (len, channels) = (self.stored.row_len(), self.stored.format.channels());
+        let (len, bytes) = (self.stored.row_len(), self.stored.format.bytes());
         let y = self.y;
         self.y += 1;
         self.row.clear();
 
         if !transpose && !flip_y {
             let row = self.source.next_row()?;
-            self.row.extend(row.chunks_exact(channels).rev().flatten());
+            self.row.extend(row.chunks_exact(bytes).rev().flatten());
             return Ok(&self.row);
         }
         if self.image.is_empty() {
@@ -180,7 +180,7 @@ impl<S: RowSource> RowSource for Orient<S> {
             let column = self
                 .image
                 .chunks_exact(len)
-                .map(|row| &row[x * channels..][..channels]);
+                .map(|row| &row[x * bytes..][..bytes]);
             if flip_y {
                 self.row.extend(column.rev().flatten());
             } else {
@@ -189,7 +189,7 @@ impl<S: RowSource> RowSource for Orient<S> {
         } else {
             let row = &self.image[(self.stored.height - 1 - y) * len..][..len];
             if flip_x {
-                self.row.extend(row.chunks_exact(channels).rev().flatten());
+                self.row.extend(row.chunks_exact(bytes).rev().flatten());
             } else {
                 self.row.extend_from_slice(row);
             }
