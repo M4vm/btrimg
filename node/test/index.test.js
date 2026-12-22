@@ -100,3 +100,12 @@ test('does not block other work', async () => {
   clearInterval(timer);
   assert.ok(ticks > 5, `${ticks}`);
 });
+
+test('AVIF works, or says that it is not there', async () => {
+  try {
+    const out = await open(photo).avif(60).avifSpeed('fast').toBuffer();
+    assert.equal((await open(out).info()).format, 'avif');
+  } catch (e) {
+    assert.equal(e.code, 'INVALID_ARGUMENT');
+  }
+});

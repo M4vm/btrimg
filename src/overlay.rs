@@ -249,7 +249,11 @@ impl<S: RowSource> Compose<S> {
         let colours = channels - usize::from(has_alpha);
         let from = (-x).max(0) as usize;
         let to = (self.info.width as i64 - x).min(self.size.0 as i64);
-        let to = to.max(from as i64) as usize;
+        if to <= from as i64 {
+            // It is wholly beside the picture.
+            return;
+        }
+        let to = to as usize;
         let start = y * self.size.0;
         let top = self.colours[(start + from) * colours..(start + to) * colours]
             .chunks_exact(colours)

@@ -13,11 +13,16 @@
 //! # Ok::<(), btrimg::Error>(())
 //! ```
 //!
-//! It reads and writes JPEG, PNG and WebP, and can crop, resize with a Lanczos3
-//! filter, rotate, flip, add borders, and turn photos upright from their EXIF
-//! orientation. Colour profiles
-//! are copied to the output, so wide-gamut photos keep their look, or used to
-//! convert to sRGB (see [`Pipeline::to_srgb`]).
+//! It reads and writes JPEG, PNG, WebP and GIF, and AVIF with the feature `avif`.
+//! It can crop, resize with a Lanczos3 filter, rotate, flip, blur, sharpen, add
+//! borders, put other pictures on top (see [`Overlay`]), and turn photos upright
+//! from their EXIF orientation. Moving pictures keep all frames with
+//! [`Pipeline::animated`]. Colour profiles are copied to the output, so wide-gamut
+//! photos keep their look, or used to convert to sRGB (see [`Pipeline::to_srgb`]).
+//! Other metadata is only kept with [`Pipeline::keep_metadata`].
+//!
+//! The steps always happen in the same order, however they are called: turn, crop,
+//! resize, grayscale, blur, sharpen, borders, overlays.
 //!
 //! # On a server
 //!
@@ -62,12 +67,10 @@
 //!   file, and transparency. Room for the worst case is counted.
 //! - Photos that are rotated or turned upside down, on request or because they
 //!   are stored that way, need the whole *output* in memory.
-//!
-//! # Not supported yet
-//!
-//! PNG output is always 8 bits
-//! per channel without a palette, and WebP output is always lossy. Only the first
-//! frame of an animation is used.
+//! - AVIF and GIF output, and AVIF input, need the whole picture in memory.
+//! - Moving pictures need a few whole frames, and writing them as WebP the finished
+//!   file.
+//! - Overlays are held in memory at the size they are put on.
 
 #![warn(missing_docs)]
 

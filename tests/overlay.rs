@@ -139,3 +139,25 @@ fn wrong_settings_and_limits_are_errors() {
     let limited = small().max_memory(1 << 20).overlay(Overlay::new(large));
     assert!(matches!(limited.to_bytes(), Err(Error::LimitExceeded(_))));
 }
+
+#[test]
+fn a_logo_beside_the_picture_changes_nothing() {
+    let below = png(png::ColorType::Rgb, 30, 20, &[10, 20, 30]);
+    let plain = btrimg::from_bytes(below.clone()).png().to_bytes().unwrap();
+    for margin in [
+        (30, 0),
+        (500, 0),
+        (-8, 0),
+        (-500, 0),
+        (0, 20),
+        (0, -8),
+        (i32::MAX, i32::MIN),
+    ] {
+        let logo = png(png::ColorType::Rgb, 8, 8, &[255, 0, 0]);
+        let logo = Overlay::new(btrimg::from_bytes(logo))
+            .position(Position::TopLeft)
+            .margin(margin.0, margin.1);
+        let p = btrimg::from_bytes(below.clone()).overlay(logo).png();
+        assert!(p.to_bytes().unwrap() == plain, "{margin:?}");
+    }
+}

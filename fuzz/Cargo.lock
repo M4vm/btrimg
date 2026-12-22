@@ -31,6 +31,8 @@ name = "btrimg"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "heifer-av1-dec",
+ "heifer-av1-enc",
  "memchr",
  "moxcms",
  "png",
@@ -108,6 +110,21 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+]
+
+[[package]]
+name = "heifer-av1-dec"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adf08e1c090904d1c3fd2b78a60d388357b6d5ee1740262483c915d24226a89a"
+
+[[package]]
+name = "heifer-av1-enc"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5aa60311bb1ac54665b76850e74a7918ed66aee0b8b726de1430d42a8cab3e11"
+dependencies = [
+ "heifer-av1-dec",
 ]
 
 [[package]]
