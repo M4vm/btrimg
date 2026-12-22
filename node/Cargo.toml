@@ -1,0 +1,28 @@
+[package]
+name = "btrimg-node"
+version = "0.1.0"
+edition = "2021"
+description = "Node.js bindings for btrimg"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+avif = ["btrimg/avif"]
+
+[dependencies]
+btrimg = { path = ".." }
+napi = { version = "3", default-features = false, features = ["napi6"] }
+napi-derive = "3"
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Not part of the crate next to it.
+[workspace]
