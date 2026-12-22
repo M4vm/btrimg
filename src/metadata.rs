@@ -6,6 +6,7 @@
 
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
+use crate::orient::Orientation;
 use crate::profile::{self, PngColours, MAX_LEN};
 
 /// What to write along with the pixels.
@@ -15,6 +16,8 @@ pub(crate) struct Metadata {
     /// The TIFF structure, without the prefix that JPEG files put before it.
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<Vec<u8>>,
+    /// How the picture still has to be turned, for formats that do not go by EXIF.
+    pub orientation: Orientation,
 }
 
 impl Metadata {
@@ -30,8 +33,8 @@ impl Metadata {
 /// What has changed about a picture that its metadata may still describe.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Changes {
-    /// It was turned the way its orientation asks for.
-    pub upright: bool,
+    /// How it still has to be turned.
+    pub orientation: Orientation,
     pub to_srgb: bool,
     /// The new width and height.
     pub size: (usize, usize),
@@ -177,9 +180,8 @@ pub(crate) fn update_exif(exif: &[u8], changes: Changes) -> Option<Vec<u8>> {
     let main = tiff.u32(4)?;
     tiff.directory(main)?;
     let (width, height) = changes.size;
-    if changes.upright {
-        tiff.set_number(main, 0x0112, 1);
-    }
+    let orientation = changes.orientation.exif_value();
+    tiff.set_number(main, 0x0112, orientation.into());
     tiff.set_number(main, 0x0100, width);
     tiff.set_number(main, 0x0101, height);
     if let Some(photo) = tiff.number(main, 0x8769) {
@@ -201,23 +203,21 @@ pub(crate) fn update_xmp(xmp: &[u8], changes: Changes) -> Option<Vec<u8>> {
         return None;
     }
     let mut xmp = xmp.to_vec();
-    if changes.upright {
-        const NAME: &[u8] = b"tiff:Orientation";
-        let found: Vec<usize> = memchr::memmem::find_iter(&xmp, NAME).collect();
-        for at in found {
-            // The end of an element.
-            if at > 0 && xmp[at - 1] == b'/' {
-                continue;
-            }
-            // An attribute, name="6", or an element, <name>6</name>.
-            let value = &mut xmp[at + NAME.len()..];
-            let skip = value
-                .iter()
-                .take_while(|c| matches!(c, b'=' | b'"' | b'\'' | b'>' | b' ' | b'\n' | b'\r'))
-                .count();
-            if let (1.., Some(digit @ b'1'..=b'8')) = (skip, value.get_mut(skip)) {
-                *digit = b'1';
-            }
+    const NAME: &[u8] = b"tiff:Orientation";
+    let found: Vec<usize> = memchr::memmem::find_iter(&xmp, NAME).collect();
+    for at in found {
+        // The end of an element.
+        if at > 0 && xmp[at - 1] == b'/' {
+            continue;
+        }
+        // An attribute, name="6", or an element, <name>6</name>.
+        let value = &mut xmp[at + NAME.len()..];
+        let skip = value
+            .iter()
+            .take_while(|c| matches!(c, b'=' | b'"' | b'\'' | b'>' | b' ' | b'\n' | b'\r'))
+            .count();
+        if let (1.., Some(digit @ b'1'..=b'8')) = (skip, value.get_mut(skip)) {
+            *digit = b'0' + changes.orientation.exif_value();
         }
     }
     Some(xmp)
@@ -300,7 +300,7 @@ mod tests {
     use super::*;
 
     const CHANGES: Changes = Changes {
-        upright: true,
+        orientation: Orientation::UPRIGHT,
         to_srgb: false,
         size: (30, 20),
     };
@@ -357,9 +357,9 @@ mod tests {
             assert_eq!(tiff.number(38, 0xA003), Some(20));
             assert_eq!(tiff.u32(34), Some(0));
             let mut kept = CHANGES;
-            kept.upright = false;
+            kept.orientation = Orientation::from_exif_value(8);
             let tiff = Tiff::new(update_exif(&sample(little), kept).unwrap()).unwrap();
-            assert_eq!(tiff.number(8, 0x0112), Some(6));
+            assert_eq!(tiff.number(8, 0x0112), Some(8));
         }
         // A thumbnail in front of other data leaves zeros.
         let mut more = sample(true);

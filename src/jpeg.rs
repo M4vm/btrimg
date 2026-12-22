@@ -167,6 +167,7 @@ impl<T: BufRead + Seek> JpegSource<T> {
             profile: self.decoder.icc_profile(),
             exif: self.decoder.exif().cloned(),
             xmp: self.decoder.xmp().cloned(),
+            orientation: self.orientation,
         }
     }
 }

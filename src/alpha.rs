@@ -29,6 +29,20 @@ pub(crate) fn premultiply(row: &mut [u8], format: PixelFormat) {
     });
 }
 
+pub(crate) fn unpremultiply(row: &mut [u8], format: PixelFormat) {
+    let channels = format.channels();
+    if format.is_deep() {
+        return deep::unpremultiply(row, channels);
+    }
+    for_each_pixel(row, channels, |colour, alpha| match u32::from(alpha) {
+        0 => colour.fill(0),
+        255 => {}
+        a => colour
+            .iter_mut()
+            .for_each(|c| *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8),
+    });
+}
+
 pub(crate) struct Premultiply<S> {
     source: S,
     row: Vec<u8>,
@@ -78,22 +92,9 @@ impl<S: RowSource> RowSource for Unpremultiply<S> {
 
     fn next_row(&mut self) -> Result<&[u8]> {
         let format = self.source.info().format;
-        let channels = format.channels();
         self.row.clear();
         self.row.extend_from_slice(self.source.next_row()?);
-        if format.is_deep() {
-            deep::unpremultiply(&mut self.row, channels);
-            return Ok(&self.row);
-        }
-        for_each_pixel(&mut self.row, channels, |colour, alpha| {
-            match u32::from(alpha) {
-                0 => colour.fill(0),
-                255 => {}
-                a => colour
-                    .iter_mut()
-                    .for_each(|c| *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8),
-            }
-        });
+        unpremultiply(&mut self.row, format);
         Ok(&self.row)
     }
 }

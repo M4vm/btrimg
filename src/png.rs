@@ -89,6 +89,7 @@ impl<R: BufRead + Seek> PngSource<R> {
             profile: chunks.colours.into_profile(format),
             exif: exif.map(Into::into),
             xmp: chunks.xmp,
+            orientation,
         };
         Ok(Self {
             reader,

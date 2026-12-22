@@ -14,6 +14,13 @@ pub(crate) struct Orientation {
 }
 
 impl Orientation {
+    #[cfg(test)]
+    pub(crate) const UPRIGHT: Self = Self {
+        transpose: false,
+        flip_x: false,
+        flip_y: false,
+    };
+
     /// From an EXIF orientation value. Unknown values mean upright.
     pub(crate) fn from_exif_value(value: u16) -> Self {
         let (transpose, flip_x, flip_y) = match value {

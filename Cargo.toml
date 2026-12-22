@@ -10,9 +10,16 @@ keywords = ["image", "resize", "jpeg", "png", "webp"]
 categories = ["multimedia::images"]
 exclude = ["/bench", "/fuzz", "/.github"]
 
+[features]
+# Reading and writing AVIF.
+avif = ["dep:heifer-av1-dec", "dep:heifer-av1-enc"]
+
 [dependencies]
 # The feature also makes `png` compress with zlib-rs, which is twice as fast.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Both are young, so a new version should be looked at first.
+heifer-av1-dec = { version = "=1.9.0", optional = true }
+heifer-av1-enc = { version = "=1.9.0", optional = true }
 memchr = "2"
 # 0.9 needs a newer Rust than the one above.
 moxcms = "0.8.2"
@@ -38,3 +45,6 @@ opt-level = 2
 
 [lints.clippy]
 chunks_exact_to_as_chunks = "allow"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

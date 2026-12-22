@@ -76,13 +76,12 @@ impl PngColours {
     pub(crate) fn into_profile(self, format: PixelFormat) -> Option<Vec<u8>> {
         let gray = format.is_gray();
         // The order is from the PNG specification.
-        if let Some(code) = self.code {
-            // The same as sRGB.
-            if let [1, 13, ..] = code {
-                return None;
-            }
-            if let Some(profile) = from_code(code) {
-                return finish(profile, gray);
+        // PNG allows no other matrix and range.
+        if let Some([primaries, curve, 0, 1]) = self.code {
+            match from_numbers(primaries.into(), curve.into(), gray) {
+                Numbers::Srgb => return None,
+                Numbers::Profile(profile) => return Some(profile),
+                Numbers::Unknown => {}
             }
         }
         if self.profile.is_some() || self.is_srgb {
@@ -141,19 +140,40 @@ pub(crate) fn to_gray(profile: &[u8]) -> Option<Vec<u8>> {
     profile.green_trc.is_some().then(|| finish(profile, true))?
 }
 
-fn from_code([primaries, curve, matrix, range]: [u8; 4]) -> Option<ColorProfile> {
-    // PNG allows nothing else.
-    if (matrix, range) != (0, 1) {
-        return None;
+/// What numbers from ITU-T H.273 say about colours.
+pub(crate) enum Numbers {
+    /// They are sRGB, or close enough.
+    Srgb,
+    Profile(Vec<u8>),
+    Unknown,
+}
+
+pub(crate) fn from_numbers(primaries: u16, curve: u16, gray: bool) -> Numbers {
+    // Video curves are shown like that of sRGB everywhere, and are close to it.
+    const LIKE_SRGB: [u16; 6] = [1, 2, 6, 13, 14, 15];
+    let like_srgb = LIKE_SRGB.contains(&curve);
+    if primaries == 1 && like_srgb {
+        return Numbers::Srgb;
     }
-    let profile = ColorProfile::new_from_cicp(CicpProfile {
-        color_primaries: CicpColorPrimaries::try_from(primaries).ok()?,
-        transfer_characteristics: TransferCharacteristics::try_from(curve).ok()?,
-        matrix_coefficients: MatrixCoefficients::Identity,
-        full_range: true,
-    });
-    // It leaves this out when it does not know the numbers.
-    profile.red_trc.is_some().then_some(profile)
+    let profile = || {
+        let number = |n: u16| u8::try_from(n).ok();
+        let profile = ColorProfile::new_from_cicp(CicpProfile {
+            color_primaries: CicpColorPrimaries::try_from(number(primaries)?).ok()?,
+            transfer_characteristics: TransferCharacteristics::try_from(if like_srgb {
+                13
+            } else {
+                number(curve)?
+            })
+            .ok()?,
+            // Profiles are for red, green and blue.
+            matrix_coefficients: MatrixCoefficients::Identity,
+            full_range: true,
+        });
+        // It leaves this out when it does not know the numbers.
+        profile.red_trc.as_ref()?;
+        finish(profile, gray)
+    };
+    profile().map_or(Numbers::Unknown, Numbers::Profile)
 }
 
 fn finish(mut profile: ColorProfile, gray: bool) -> Option<Vec<u8>> {
@@ -179,7 +199,7 @@ fn finish(mut profile: ColorProfile, gray: bool) -> Option<Vec<u8>> {
         let text = LocalizableString::new("en".into(), "US".into(), s.into());
         Some(ProfileText::Localizable(vec![text]))
     };
-    profile.description = text("Colours of a PNG");
+    profile.description = text("From the colours of the file");
     profile.copyright = text("Public Domain");
     let mut profile = profile.encode().ok()?;
     // The time it was made. The same input should always give the same output.
@@ -204,4 +224,33 @@ fn read_iccp(chunk: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         .take(MAX_LEN as u64 + 1)
         .read_to_end(&mut profile)?;
     Ok(Some(profile))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_become_profiles() {
+        for (primaries, curve) in [(1, 13), (1, 1), (1, 2)] {
+            let numbers = from_numbers(primaries, curve, false);
+            assert!(matches!(numbers, Numbers::Srgb));
+        }
+        for (primaries, curve) in [(900, 13), (2, 2), (12, 900), (12, 3)] {
+            let numbers = from_numbers(primaries, curve, false);
+            assert!(matches!(numbers, Numbers::Unknown), "{primaries} {curve}");
+        }
+        let profile = |primaries, curve, gray| match from_numbers(primaries, curve, gray) {
+            Numbers::Profile(profile) => profile,
+            _ => panic!("{primaries} {curve}"),
+        };
+        for (primaries, curve) in [(12, 13), (9, 14), (9, 16), (1, 4)] {
+            assert!(fits(&profile(primaries, curve, false), PixelFormat::Rgb));
+            assert!(fits(&profile(primaries, curve, true), PixelFormat::Luma));
+        }
+        let p3 = ColorProfile::new_from_slice(&profile(12, 13, false)).unwrap();
+        let real = ColorProfile::new_display_p3();
+        assert!((p3.red_colorant.x - real.red_colorant.x).abs() < 1e-3);
+        assert!((p3.green_colorant.y - real.green_colorant.y).abs() < 1e-3);
+    }
 }

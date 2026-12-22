@@ -176,7 +176,9 @@ fn write_file<W: Write>(
     picture: Vec<([u8; 4], Vec<u8>)>,
     mut writer: W,
 ) -> Result<()> {
-    let Metadata { profile, exif, xmp } = metadata;
+    let Metadata {
+        profile, exif, xmp, ..
+    } = metadata;
     let mut chunks = Vec::new();
     let flags = u8::from(profile.is_some()) << 5
         | u8::from(see_through) << 4

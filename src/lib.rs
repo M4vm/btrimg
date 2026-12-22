@@ -72,6 +72,8 @@
 #![warn(missing_docs)]
 
 mod alpha;
+#[cfg(feature = "avif")]
+mod avif;
 mod baseline;
 mod buffered;
 mod crop;
@@ -105,6 +107,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zune_core::bytestream::ZCursor;
 
 use alpha::{Flatten, Premultiply, Unpremultiply};
+#[cfg(feature = "avif")]
+use avif::AvifSource;
+#[cfg(feature = "avif")]
+pub use avif::Speed as AvifSpeed;
 use crop::{Crop, Rect};
 use deep::Narrow;
 pub use error::{Error, Result};
@@ -155,8 +161,21 @@ pub enum Format {
     Jpeg,
     /// PNG.
     Png,
-    /// WebP. It is read in all its forms, and written with loss.
+    /// WebP, with or without loss.
     WebP,
+    /// AVIF. Needs the `avif` feature of this crate.
+    #[cfg(feature = "avif")]
+    Avif,
+}
+
+impl Format {
+    fn default_quality(self) -> u8 {
+        match self {
+            #[cfg(feature = "avif")]
+            Format::Avif => 55,
+            _ => 80,
+        }
+    }
 }
 
 /// What the header of an image says. See [`Pipeline::info`].
@@ -263,6 +282,15 @@ impl Output {
         self
     }
 
+    /// Write AVIF with the given quality, from 1 to 100. See [`Pipeline::avif`].
+    #[cfg(feature = "avif")]
+    pub fn avif(mut self, quality: u8) -> Self {
+        self.format = Some(Format::Avif);
+        self.kind = Kind::Plain;
+        self.quality = Some(quality);
+        self
+    }
+
     /// Write WebP without loss. See [`Pipeline::webp_lossless`].
     pub fn webp_lossless(mut self) -> Self {
         self.format = Some(Format::WebP);
@@ -329,7 +357,9 @@ pub struct Pipeline {
     format: Option<Format>,
     kind: Kind,
     dither: bool,
-    quality: u8,
+    quality: Option<u8>,
+    #[cfg(feature = "avif")]
+    avif_speed: AvifSpeed,
     limits: Limits,
 }
 
@@ -375,7 +405,9 @@ impl Pipeline {
             format: None,
             kind: Kind::Plain,
             dither: true,
-            quality: 80,
+            quality: None,
+            #[cfg(feature = "avif")]
+            avif_speed: AvifSpeed::default(),
             limits: Limits::default(),
         }
     }
@@ -572,7 +604,7 @@ impl Pipeline {
     pub fn jpeg(mut self, quality: u8) -> Self {
         self.format = Some(Format::Jpeg);
         self.kind = Kind::Plain;
-        self.quality = quality;
+        self.quality = Some(quality);
         self
     }
 
@@ -626,7 +658,7 @@ impl Pipeline {
     pub fn webp(mut self, quality: u8) -> Self {
         self.format = Some(Format::WebP);
         self.kind = Kind::Plain;
-        self.quality = quality;
+        self.quality = Some(quality);
         self
     }
 
@@ -638,6 +670,26 @@ impl Pipeline {
     pub fn webp_lossless(mut self) -> Self {
         self.format = Some(Format::WebP);
         self.kind = Kind::Lossless;
+        self
+    }
+
+    /// Write AVIF with the given quality, from 1 to 100. Needs the `avif` feature.
+    ///
+    /// Files are smaller than WebP, but take far longer to make and need much more
+    /// memory, about 22 bytes per pixel, or 46 from quality 90 on. The scale is not
+    /// that of JPEG: 50 to 60 looks like a JPEG of 80. Without a call to this it is 55.
+    #[cfg(feature = "avif")]
+    pub fn avif(mut self, quality: u8) -> Self {
+        self.format = Some(Format::Avif);
+        self.kind = Kind::Plain;
+        self.quality = Some(quality);
+        self
+    }
+
+    /// How long to look for a smaller AVIF. The default is [`AvifSpeed::Medium`].
+    #[cfg(feature = "avif")]
+    pub fn avif_speed(mut self, speed: AvifSpeed) -> Self {
+        self.avif_speed = speed;
         self
     }
 
@@ -700,6 +752,13 @@ impl Pipeline {
                 let info = png.info();
                 let has_alpha = info.format.has_alpha();
                 (info.width, info.height, png.orientation(), has_alpha)
+            }
+            #[cfg(feature = "avif")]
+            Format::Avif => {
+                let file = avif::File::read(&mut input, false)?;
+                let info = file.info();
+                let has_alpha = info.format.has_alpha();
+                (info.width, info.height, file.orientation(), has_alpha)
             }
             Format::WebP => {
                 let file = webp::File::read(&mut input, false)?;
@@ -844,8 +903,8 @@ impl Pipeline {
         if outputs.is_empty() {
             return Ok(());
         }
-        let qualities = outputs.iter().map(|o| o.quality.unwrap_or(self.quality));
-        if qualities.into_iter().any(|q| !(1..=100).contains(&q)) {
+        let mut qualities = outputs.iter().filter_map(|o| o.quality.or(self.quality));
+        if qualities.any(|q| !(1..=100).contains(&q)) {
             return Err(Error::InvalidArgument(
                 "the quality must be 1 to 100".into(),
             ));
@@ -879,6 +938,11 @@ impl Pipeline {
                 }
                 Format::WebP if job.kind == Kind::Lossless => {
                     webp::encode_lossless(job.source, job.metadata, &mut writer)?
+                }
+                #[cfg(feature = "avif")]
+                Format::Avif => {
+                    let speed = self.avif_speed;
+                    avif::encode(job.source, job.quality, speed, job.metadata, &mut writer)?
                 }
                 Format::WebP => webp::encode(job.source, job.quality, job.metadata, &mut writer)?,
             }
@@ -975,7 +1039,10 @@ impl Pipeline {
             .iter()
             .map(|o| o.format.or(self.format).unwrap_or(from))
             .collect();
-        let quality = |i: usize| outputs[i].quality.unwrap_or(self.quality);
+        let quality = |i: usize| {
+            let asked = outputs[i].quality.or(self.quality);
+            asked.unwrap_or(formats[i].default_quality())
+        };
         let needs_rgb =
             |i: usize| formats[i] == Format::Png || self.kind_of(&outputs[i]) == Kind::Lossless;
         // What is left to do after resizing, if the colours are converted.
@@ -1062,6 +1129,21 @@ impl Pipeline {
                     &mut budget,
                 )?
             }
+            #[cfg(feature = "avif")]
+            Format::Avif => {
+                let mut avif = AvifSource::new(input, self.keep_metadata, &mut budget)?;
+                let (orientation, metadata) = (avif.orientation(), avif.take_metadata());
+                self.build_rgb(
+                    avif,
+                    orientation,
+                    metadata,
+                    &formats,
+                    outputs,
+                    srgb,
+                    &mut conversion,
+                    &mut budget,
+                )?
+            }
             Format::WebP => {
                 let mut webp = WebpSource::new(input, self.keep_metadata, &mut budget)?;
                 let (orientation, metadata) = (webp.orientation(), webp.take_metadata());
@@ -1078,7 +1160,9 @@ impl Pipeline {
             }
         };
         let mut jobs = Vec::with_capacity(sources.len());
-        for (i, (mut source, format)) in sources.into_iter().zip(formats).enumerate() {
+        for (i, (mut source, format)) in
+            sources.into_iter().zip(formats.iter().copied()).enumerate()
+        {
             match &conversion {
                 None | Some(Conversion::None) => {}
                 Some(conversion) => source = Box::new(ToSrgb::new(source, conversion.clone())),
@@ -1145,9 +1229,16 @@ impl Pipeline {
                 ..Default::default()
             };
             if self.keep_metadata {
+                // Without turning it, the viewer still has to.
+                let left = if self.auto_orient {
+                    Orientation::default()
+                } else {
+                    metadata.orientation
+                };
+                kept.orientation = left;
                 let info = source.info();
                 let changes = Changes {
-                    upright: self.auto_orient,
+                    orientation: left,
                     to_srgb: conversion.is_some(),
                     size: (info.width, info.height),
                 };
@@ -1164,6 +1255,12 @@ impl Pipeline {
                 } else {
                     webp::encoder_memory(info)
                 }])?;
+            }
+            #[cfg(feature = "avif")]
+            if format == Format::Avif {
+                let info = source.info();
+                let each = avif::encoder_memory(info.format, quality(i));
+                budget.claim(&[info.width, info.height, each])?;
             }
             if format == Format::Png {
                 png::claim_encoder(source.info(), kind.for_png(self.dither), &mut budget)?;
@@ -1338,6 +1435,10 @@ fn format_of(path: &Path) -> Result<Option<Format>> {
     let Some(e) = path.extension() else {
         return Ok(None);
     };
+    #[cfg(feature = "avif")]
+    if e.eq_ignore_ascii_case("avif") {
+        return Ok(Some(Format::Avif));
+    }
     if e.eq_ignore_ascii_case("png") {
         Ok(Some(Format::Png))
     } else if e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") {
@@ -1363,13 +1464,17 @@ fn largest(plans: &[Option<ResizePlan>], rect: Rect) -> usize {
 
 fn sniff<R: Read + Seek>(input: &mut R) -> Result<Format> {
     let mut magic = Vec::new();
-    input.by_ref().take(12).read_to_end(&mut magic)?;
+    input.by_ref().take(256).read_to_end(&mut magic)?;
     input.seek(SeekFrom::Start(0))?;
+    #[cfg(feature = "avif")]
+    if avif::is_avif(&magic) {
+        return Ok(Format::Avif);
+    }
     if magic.starts_with(&[0xFF, 0xD8]) {
         Ok(Format::Jpeg)
     } else if magic.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(Format::Png)
-    } else if magic.starts_with(b"RIFF") && magic.ends_with(b"WEBP") {
+    } else if magic.starts_with(b"RIFF") && magic.get(8..12) == Some(b"WEBP") {
         Ok(Format::WebP)
     } else {
         Err(Error::Decode("not a JPEG, PNG or WebP file".into()))

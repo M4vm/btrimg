@@ -213,7 +213,12 @@ impl File {
                 },
             },
             orientation,
-            metadata: Metadata { profile, exif, xmp },
+            metadata: Metadata {
+                profile,
+                exif,
+                xmp,
+                orientation,
+            },
             frame,
         })
     }

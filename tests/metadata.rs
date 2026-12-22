@@ -85,11 +85,14 @@ fn with_everything() -> Vec<u8> {
     png(png::ColorType::Rgb, &[exif], &[xmp_chunk(true)])
 }
 
-fn outputs() -> [Output; 3] {
-    [
+fn outputs() -> Vec<Output> {
+    vec![
         Output::new().png(),
         Output::new().jpeg(80),
         Output::new().webp(80),
+        Output::new().webp_lossless(),
+        #[cfg(feature = "avif")]
+        Output::new().avif(60),
     ]
 }
 
@@ -144,10 +147,10 @@ fn too_much_for_a_jpeg_is_left_out() {
     let mut long = exif();
     long.extend(vec![7; 70_000]);
     let source = png(png::ColorType::Rgb, &[chunk(b"eXIf", &long)], &[]);
-    let [png, jpeg, webp] = <[_; 3]>::try_from(
+    let [png, jpeg, webp, ..] = <[_; 4]>::try_from(
         btrimg::from_bytes(source)
             .keep_metadata(true)
-            .to_bytes_many(outputs())
+            .to_bytes_many(outputs().into_iter().take(4))
             .unwrap(),
     )
     .unwrap();
