@@ -96,11 +96,12 @@ says otherwise). `index.d.ts` lists everything.
 
 | Task | btrimg | `image` | sharp |
 |---|---|---|---|
-| JPEG to JPEG, 800x533 | 46 ms, 5 MB | 118 ms, 84 MB | 77 ms, 99 MB |
-| JPEG to JPEG, 3000x2000 | 124 ms, 6 MB | 202 ms, 125 MB | 165 ms, 239 MB |
-| Progressive JPEG to JPEG, 800x533 | 73 ms, 14 MB | 345 ms, 153 MB | 243 ms, 190 MB |
-| PNG to PNG, 800x533 | 276 ms, 6 MB | 264 ms, 84 MB | 291 ms, 143 MB |
-| JPEG to JPEG, 800x533, 8 at once | 108 img/s, 9 MB | 35 img/s, 641 MB | 62 img/s, 255 MB |
+| JPEG to JPEG, 800x533 | 44 ms, 6 MB | 118 ms, 85 MB | 76 ms, 102 MB |
+| JPEG to JPEG, 3000x2000 | 107 ms, 6 MB | 203 ms, 126 MB | 166 ms, 227 MB |
+| JPEG to JPEG, 6000x4000 (not resized) | 134 ms, 7 MB | 379 ms, 149 MB | 221 ms, 345 MB |
+| Progressive JPEG to JPEG, 800x533 | 74 ms, 14 MB | 374 ms, 153 MB | 246 ms, 192 MB |
+| PNG to PNG, 800x533 | 291 ms, 7 MB | 265 ms, 84 MB | 288 ms, 145 MB |
+| JPEG to JPEG, 800x533, 8 at once | 110 img/s, 10 MB | 34 img/s, 633 MB | 60 img/s, 250 MB |
 
 The JPEG has its colour stored at half size (4:2:0), as phones and most
 software do. Memory is the peak for the whole
@@ -113,13 +114,11 @@ to 56 dB, against 31 to 35 dB for saving at quality 80. Turn it off with
 `fast_shrink(false)`.
 
 The JPEG encoder is our own too. At the same settings it writes the same image
-data as libjpeg-turbo, bit for bit, in about the same time. The table was made
-before it replaced the `jpeg-encoder` crate, so large JPEGs are faster now: 24 MP
-at full size takes about 40% of the time it did.
+data as libjpeg-turbo, bit for bit, in about the same time.
 
 WebP files were 17% to 39% smaller than JPEGs at the same quality setting on two
-photos in different sizes (the pictures are not equally sharp), but slower to make: 24 MP to 800x533 took 143 to 213 ms
-in 5 MB, and to 3000x2000 about 1.1 s in 9 MB. The encoder is our own. On ten
+photos in different sizes (the pictures are not equally sharp), but slower to make: 24 MP to 800x533 took 98 to 136 ms
+in 5 MB, and to 3000x2000 about 0.6 s in 9 MB. The encoder is our own. On ten
 photos of the Kodak set and three wallpapers, its files were 2.6% smaller than
 those of libwebp's default method at equal PSNR and 2.8% at equal SSIM, in about
 the same time and a fraction of the memory.
@@ -140,8 +139,8 @@ are for 24 MP:
 | Interlaced PNG | 70 MB |
 | Reading WebP | 9 MB in all for a lossy file of 2 MB, 13 MB if it is transparent, 32 MB for a lossless one of 23 MB. The file itself is held in memory |
 | Writing WebP | about the size of the file. `max_memory` counts 2 bytes per output pixel, or 8 if it may be transparent |
-| Writing WebP without loss | 109 MB in all for a photo |
-| Reading or writing AVIF | the whole picture. Writing took 250 MB in all at the fast speed and 333 MB at the medium one |
+| Writing WebP without loss | 107 MB in all, and 4 s, for a photo |
+| Reading or writing AVIF | the whole picture. Writing took 284 MB in all and 6 s at the fast speed, 357 MB and 13 s at the medium one |
 | Writing GIF | the whole output |
 | Moving pictures | a few whole frames, and for WebP output the finished file |
 | Overlays | the size of what is put on top |
