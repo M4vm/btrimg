@@ -8,12 +8,18 @@ license = "MIT"
 repository = "https://github.com/M4vm/btrimg"
 keywords = ["image", "resize", "jpeg", "png", "webp"]
 categories = ["multimedia::images"]
-exclude = ["/bench", "/fuzz", "/.github"]
+exclude = ["/bench", "/fuzz", "/node", "/.github"]
+
+[features]
+# Reading and writing AVIF.
+avif = ["dep:heifer-av1-dec", "dep:heifer-av1-enc"]
 
 [dependencies]
 # The feature also makes `png` compress with zlib-rs, which is twice as fast.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-image-webp = "0.2.5"
+# Both are young, so a new version should be looked at first.
+heifer-av1-dec = { version = "=1.9.0", optional = true }
+heifer-av1-enc = { version = "=1.9.0", optional = true }
 memchr = "2"
 # 0.9 needs a newer Rust than the one above.
 moxcms = "0.8.2"
@@ -22,6 +28,7 @@ zune-core = "0.5.4"
 zune-jpeg = "0.5.17"
 
 [dev-dependencies]
+image-webp = "0.2.5"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 
 [profile.release]
@@ -38,3 +45,6 @@ opt-level = 2
 
 [lints.clippy]
 chunks_exact_to_as_chunks = "allow"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

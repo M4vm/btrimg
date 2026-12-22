@@ -1,0 +1,15 @@
+{
+  "name": "btrimg",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Image processing that works a few rows at a time, for low and predictable memory use",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/M4vm/btrimg.git", "directory": "node" },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "build": "node build.js",
+    "test": "node --test"
+  }
+}

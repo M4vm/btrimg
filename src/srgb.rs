@@ -3,9 +3,11 @@
 use std::sync::Arc;
 
 use moxcms::{
-    ColorProfile, DataColorSpace, Layout, ParsingOptions, Transform8BitExecutor, TransformOptions,
+    ColorProfile, DataColorSpace, Layout, ParsingOptions, Transform16BitExecutor,
+    Transform8BitExecutor, TransformOptions,
 };
 
+use crate::deep::{load, store};
 use crate::limits::Budget;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Error, Result};
@@ -13,6 +15,15 @@ use crate::{Error, Result};
 /// What reading a profile and preparing a conversion can take, besides copies of
 /// the profile itself.
 const MEMORY: usize = 8 << 20;
+
+pub(crate) fn read(profile: &[u8]) -> Option<ColorProfile> {
+    let options = ParsingOptions {
+        max_profile_size: crate::profile::MAX_LEN,
+        max_allowed_clut_size: crate::profile::MAX_LEN,
+        ..Default::default()
+    };
+    ColorProfile::new_from_slice_with_options(profile, options).ok()
+}
 
 #[derive(Clone)]
 pub(crate) enum Conversion {
@@ -23,6 +34,12 @@ pub(crate) enum Conversion {
     Rgb {
         opaque: Arc<Transform8BitExecutor>,
         alpha: Arc<Transform8BitExecutor>,
+    },
+    /// For 16 bits per sample. The result for each level of gray.
+    DeepGray(Arc<[u16]>),
+    DeepRgb {
+        opaque: Arc<Transform16BitExecutor>,
+        alpha: Arc<Transform16BitExecutor>,
     },
     /// The levels are looked up in the table afterwards. See [`deepen`].
     Cmyk(Arc<Transform8BitExecutor>, Box<[u8; 256]>),
@@ -67,13 +84,35 @@ impl Conversion {
         Ok(Self::read(profile, format))
     }
 
-    fn read(profile: &[u8], format: PixelFormat) -> Option<Self> {
-        let options = ParsingOptions {
-            max_profile_size: crate::profile::MAX_LEN,
-            max_allowed_clut_size: crate::profile::MAX_LEN,
-            ..Default::default()
+    fn read_deep(profile: &[u8], format: PixelFormat) -> Option<Self> {
+        let usual = Self::read(profile, format.narrow())?;
+        let (from, to) = (read(profile)?, ColorProfile::new_srgb());
+        let transform = |a, b| {
+            from.create_transform_16bit(a, &to, b, TransformOptions::default())
+                .ok()
         };
-        let from = ColorProfile::new_from_slice_with_options(profile, options).ok()?;
+        Some(match usual {
+            Self::Gray(_) => {
+                let levels: Vec<u16> = (0..=u16::MAX).collect();
+                let mut rgb = vec![0; levels.len() * 3];
+                transform(Layout::Gray, Layout::Rgb)?
+                    .transform(&levels, &mut rgb)
+                    .ok()?;
+                Self::DeepGray(rgb.as_chunks::<3>().0.iter().map(|p| p[1]).collect())
+            }
+            Self::Rgb { .. } => Self::DeepRgb {
+                opaque: transform(Layout::Rgb, Layout::Rgb)?,
+                alpha: transform(Layout::Rgba, Layout::Rgba)?,
+            },
+            _ => Self::None,
+        })
+    }
+
+    fn read(profile: &[u8], format: PixelFormat) -> Option<Self> {
+        if format.is_deep() {
+            return Self::read_deep(profile, format);
+        }
+        let from = read(profile)?;
         let to = ColorProfile::new_srgb();
         let transform = |a, b| {
             from.create_transform_8bit(a, &to, b, TransformOptions::default())
@@ -124,6 +163,30 @@ impl Conversion {
             _ => None,
         }
     }
+}
+
+/// Converts RGBA pixels from sRGB to the colours of `profile`, which is for RGB. If
+/// it cannot be used that way round, nothing changes.
+pub(crate) fn from_srgb(profile: &[u8], pixels: &mut [u8], budget: &mut Budget) -> Result<()> {
+    budget.claim(&[MEMORY])?;
+    budget.claim(&[profile.len(), 4])?;
+    let Some(transform) = read(profile).and_then(|to| {
+        let options = TransformOptions::default();
+        ColorProfile::new_srgb()
+            .create_transform_8bit(Layout::Rgba, &to, Layout::Rgba, options)
+            .ok()
+    }) else {
+        return Ok(());
+    };
+    let mut before = Vec::new();
+    for part in pixels.chunks_mut(4096) {
+        before.clear();
+        before.extend_from_slice(part);
+        if transform.transform(&before, part).is_err() {
+            part.copy_from_slice(&before);
+        }
+    }
+    Ok(())
 }
 
 /// A stage that applies a [`Conversion`].
@@ -186,6 +249,24 @@ impl<S: RowSource> RowSource for ToSrgb<S> {
             Conversion::Rgb { opaque, alpha } => {
                 let transform = if format.has_alpha() { alpha } else { opaque };
                 transform.transform(row, &mut self.row).map_err(failed)?;
+            }
+            Conversion::DeepGray(table) => {
+                let values = load(row).enumerate().map(|(i, v)| {
+                    // The others are alpha.
+                    if i % format.channels() == 0 {
+                        table[usize::from(v)]
+                    } else {
+                        v
+                    }
+                });
+                store(values, &mut self.row);
+            }
+            Conversion::DeepRgb { opaque, alpha } => {
+                let transform = if format.has_alpha() { alpha } else { opaque };
+                let input: Vec<u16> = load(row).collect();
+                let mut output = vec![0; input.len()];
+                transform.transform(&input, &mut output).map_err(failed)?;
+                store(output, &mut self.row);
             }
             Conversion::Cmyk(transform, deeper) => {
                 self.input.clear();

@@ -10,7 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-btrimg = { path = ".." }
+btrimg = { path = "..", features = ["avif"] }
 libfuzzer-sys = "0.4"
 
 [[bin]]

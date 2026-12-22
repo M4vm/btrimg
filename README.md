@@ -33,12 +33,18 @@ btrimg::open("in.jpg").save_many([
 
 ## Features
 
-- Reads and writes JPEG, PNG and WebP, all without C code
+- Reads and writes JPEG, PNG, WebP and GIF, all without C code. AVIF is there
+  too with the feature `avif`
+- WebP with or without loss, and PNG with 8 or 16 bits per channel or a palette
+- Moving GIF and WebP pictures: keeps all frames with `animated(true)`, and turns
+  one kind into the other
 - Lanczos3 resize that fits inside a box, covers it, fills it up with
   borders, or stretches to it
 - Makes several sizes from one decode, each with its own format and quality
 - Crop
 - Rotates by quarter turns, flips, and adds borders or fills up to an exact size
+- Puts logos or watermarks on top, at any of nine places or tiled
+- Blurs, sharpens, and makes pictures gray
 - Can leave small images at their size instead of enlarging them
 - Reads the size, format and orientation of a file without decoding it
 - Turns photos upright from their EXIF orientation
@@ -46,8 +52,41 @@ btrimg::open("in.jpg").save_many([
 - Keeps colour profiles, so wide-gamut photos (such as Display P3 from recent
   phones) look right, or converts the colours to sRGB with `to_srgb(true)`,
   including CMYK photos from print
+- Can keep EXIF and XMP with `keep_metadata(true)`, corrected for the new size
+  and orientation
 - Refuses images over a pixel or memory limit before decoding them. By default
   that is 268 megapixels or 512 MiB; change it with `max_pixels` and `max_memory`.
+
+## AVIF
+
+```sh
+cargo add btrimg --git https://github.com/M4vm/btrimg --features avif
+```
+
+This adds `heifer-av1-dec` and `heifer-av1-enc`, which are also written in Rust
+alone. They are off by default because they are young and mostly the work of one
+person, and because AVIF needs the whole picture in memory.
+
+## Node.js
+
+`node/` has bindings, which are not on npm yet. They need Rust to build:
+
+```sh
+cd node && npm run build    # add `-- --features avif` for AVIF
+```
+
+```js
+const { open, output } = require('./node');
+
+await open('in.jpg').resize(800, 600, 'cover').webp(80).save('out.webp');
+const [large, small] = await open(upload).jpeg().toBuffers([
+  output().resize(1600, 1600),
+  output().resize(200, 200, 'cover'),
+]);
+```
+
+The work runs on Node's own background threads (4 unless `UV_THREADPOOL_SIZE`
+says otherwise). `index.d.ts` lists everything.
 
 ## Results
 
@@ -101,6 +140,11 @@ are for 24 MP:
 | Interlaced PNG | 70 MB |
 | Reading WebP | 9 MB in all for a lossy file of 2 MB, 13 MB if it is transparent, 32 MB for a lossless one of 23 MB. The file itself is held in memory |
 | Writing WebP | about the size of the file. `max_memory` counts 2 bytes per output pixel, or 8 if it may be transparent |
+| Writing WebP without loss | 109 MB in all for a photo |
+| Reading or writing AVIF | the whole picture. Writing took 250 MB in all at the fast speed and 333 MB at the medium one |
+| Writing GIF | the whole output |
+| Moving pictures | a few whole frames, and for WebP output the finished file |
+| Overlays | the size of what is put on top |
 | Converting to sRGB | 8 MB, by estimate |
 | Several sizes at once | all but the largest output |
 | Photo stored rotated, or rotated on request, when resized | the size of the output |
@@ -113,11 +157,13 @@ are for 24 MP:
 - Without `to_srgb`, CMYK photos are converted by a simple formula that ignores
   their profile, so the colours can be well off.
 - Profiles that do not match the output or are over 4 MB are dropped.
-- Other metadata is dropped, including the PNG chunks that describe colour
-  without a profile (`gAMA`, `cHRM`, `cICP`).
-- WebP output is always lossy, except for transparency, and up to 16383 px per
-  side. Only the first frame of an animation is read.
-- PNG output is always 8 bits per channel and never uses a palette.
+- Without `keep_metadata`, EXIF and XMP are dropped. GIF output has neither them
+  nor a profile, so its colours are converted to sRGB.
+- WebP is limited to 16383 px per side.
+- 16 bits per channel are only kept from PNG to PNG, with `png16()`. All else has 8.
+- Pixels in GIF output are either transparent or not. Each frame has up to 256
+  colours.
+- Moving AVIF and PNG pictures are read as still ones.
 - Fast code exists for x86-64 with AVX2 and for 64-bit ARM. The ARM version is
   tested but has not been benchmarked. Other CPUs use slower portable code.
 - Unusual JPEGs (CMYK, irregular scans) use a slower decoder, `zune-jpeg`. So do

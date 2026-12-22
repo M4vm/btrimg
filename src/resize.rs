@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+use crate::deep::AnyScaler;
 use crate::limits::Budget;
 use crate::row::{ImageInfo, RowSource};
 use crate::Result;
@@ -54,12 +55,33 @@ impl Window {
     }
 
     /// Upper bound on the weights needed per output sample.
-    fn max_taps(self, dst: usize, align: usize) -> usize {
+    pub(crate) fn max_taps(self, dst: usize, align: usize) -> usize {
         let support = LOBES * (self.len / dst as f64).max(1.0);
         ((2.0 * support).ceil() as usize + 2)
             .min(self.to - self.from)
             .next_multiple_of(align)
     }
+}
+
+/// Maps `window` onto `dst` samples. For each there is the first source sample it
+/// uses, and the weights from there on.
+pub(crate) fn float_weights(window: Window, dst: usize) -> Vec<(usize, Vec<f64>)> {
+    let scale = window.len / dst as f64;
+    let filter_scale = scale.max(1.0);
+    let support = LOBES * filter_scale;
+    (0..dst)
+        .map(|i| {
+            let centre = window.start + (i as f64 + 0.5) * scale;
+            let start = ((centre - support).floor().max(0.0) as usize).max(window.from);
+            let end = ((centre + support).ceil() as usize).min(window.to);
+            let mut w: Vec<f64> = (start..end)
+                .map(|j| lanczos3((j as f64 + 0.5 - centre) / filter_scale))
+                .collect();
+            let sum: f64 = w.iter().sum();
+            w.iter_mut().for_each(|v| *v /= sum);
+            (start, w)
+        })
+        .collect()
 }
 
 /// Fixed-point filter weights for every output position along one axis.
@@ -75,23 +97,7 @@ struct Weights {
 impl Weights {
     /// Maps `window` onto `dst` samples.
     fn new(window: Window, dst: usize, align: usize, max_bits: u32) -> Self {
-        let scale = window.len / dst as f64;
-        let filter_scale = scale.max(1.0);
-        let support = LOBES * filter_scale;
-
-        let windows: Vec<(usize, Vec<f64>)> = (0..dst)
-            .map(|i| {
-                let centre = window.start + (i as f64 + 0.5) * scale;
-                let start = ((centre - support).floor().max(0.0) as usize).max(window.from);
-                let end = ((centre + support).ceil() as usize).min(window.to);
-                let mut w: Vec<f64> = (start..end)
-                    .map(|j| lanczos3((j as f64 + 0.5 - centre) / filter_scale))
-                    .collect();
-                let sum: f64 = w.iter().sum();
-                w.iter_mut().for_each(|v| *v /= sum);
-                (start, w)
-            })
-            .collect();
+        let windows = float_weights(window, dst);
 
         let peak = windows
             .iter()
@@ -295,7 +301,7 @@ impl Queue {
 pub(crate) struct Resize<S> {
     source: S,
     info: ImageInfo,
-    scaler: Scaler,
+    scaler: AnyScaler,
     out: Vec<u8>,
 }
 
@@ -314,14 +320,7 @@ impl<S: RowSource> Resize<S> {
             height,
             format: src.format,
         };
-        let scaler = Scaler::new(
-            src.width,
-            src.format.channels(),
-            windows,
-            width,
-            height,
-            budget,
-        )?;
+        let scaler = AnyScaler::new(src, windows, width, height, budget)?;
         Ok(Self {
             source,
             info,
@@ -992,10 +991,13 @@ mod tests {
     #[test]
     fn ring_only_holds_the_filter_window() {
         let r = resize(pixels(60, 4000, PixelFormat::Luma, |_| 0), 8, 533);
+        let AnyScaler::Usual(scaler) = &r.scaler else {
+            unreachable!("these are 8 bits");
+        };
         assert!(
-            r.scaler.vertical.stride <= 47,
+            scaler.vertical.stride <= 47,
             "{} rows buffered",
-            r.scaler.vertical.stride
+            scaler.vertical.stride
         );
     }
 }

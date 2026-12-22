@@ -228,7 +228,7 @@ fn read_number(reader: &mut BitReader, class: usize) -> usize {
 
 /// Where short distances lead: rows up in the high half, and eight less the
 /// columns to the left in the low one.
-const NEAR: [u8; 120] = [
+pub(super) const NEAR: [u8; 120] = [
     0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a, 0x26, 0x2a, 0x38, 0x05, 0x37, 0x39,
     0x15, 0x1b, 0x36, 0x3a, 0x25, 0x2b, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b, 0x46, 0x4a,
     0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03, 0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d,
@@ -406,7 +406,7 @@ impl Stored {
 }
 
 /// How many squares of a size cover a picture.
-fn blocks(width: usize, height: usize, bits: u32) -> (usize, usize) {
+pub(super) fn blocks(width: usize, height: usize, bits: u32) -> (usize, usize) {
     (width.div_ceil(1 << bits), height.div_ceil(1 << bits))
 }
 
@@ -477,7 +477,7 @@ fn each(f: impl Fn(usize) -> i32) -> u32 {
 }
 
 #[inline(always)]
-fn guess(mode: u32, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
+pub(super) fn guess(mode: u32, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
     let channels = |p: u32| p.to_le_bytes().map(i32::from);
     match mode {
         1 => l,

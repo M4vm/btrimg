@@ -5,6 +5,7 @@
 
 use std::io::Write;
 
+use crate::metadata::Metadata;
 use crate::row::{PixelFormat, RowSource};
 use crate::{Error, Result};
 
@@ -737,13 +738,24 @@ fn header(
     components: usize,
     halved: bool,
     quantisers: &[Quantiser; 2],
-    profile: Option<&[u8]>,
+    metadata: &Metadata,
 ) -> Result<Vec<u8>> {
     let tables = if components == 1 { 1 } else { 2 };
     let mut out = vec![0xFF, 0xD8];
     // JFIF 1.2, square pixels.
     segment(&mut out, 0xE0, &[b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"]);
-    if let Some(profile) = profile {
+    // Those that do not fit in one segment are left out.
+    for (prefix, content) in [
+        (&b"Exif\0\0"[..], &metadata.exif),
+        (b"http://ns.adobe.com/xap/1.0/\0", &metadata.xmp),
+    ] {
+        if let Some(content) = content {
+            if 2 + prefix.len() + content.len() <= 65535 {
+                segment(&mut out, 0xE1, &[prefix, content]);
+            }
+        }
+    }
+    if let Some(profile) = &metadata.profile {
         let parts = profile.chunks(65535 - 2 - 14);
         let count = u8::try_from(parts.len())
             .map_err(|_| Error::Encode("the colour profile is too large".into()))?;
@@ -781,7 +793,7 @@ fn header(
 pub(crate) fn encode<S: RowSource, W: Write>(
     mut source: S,
     quality: u8,
-    profile: Option<Vec<u8>>,
+    metadata: Metadata,
     writer: W,
 ) -> Result<()> {
     let info = source.info();
@@ -802,7 +814,7 @@ pub(crate) fn encode<S: RowSource, W: Write>(
     if components == 3 {
         planes.resize(3, vec![0; if halved { stride / 2 * 8 } else { stride * 8 }]);
     }
-    let mut out = header(size, components, halved, &quantisers, profile.as_deref())?;
+    let mut out = header(size, components, halved, &quantisers, &metadata)?;
     let len = out.len();
     out.resize(len.max(1 << 16) + LARGEST, 0);
     let mut encoder = Encoder {
@@ -930,7 +942,13 @@ mod tests {
             };
             let data = picture(width, height, channels, kind as u32);
             let mut out = Vec::new();
-            encode(Pixels { info, data, y: 0 }, quality, None, &mut out).unwrap();
+            encode(
+                Pixels { info, data, y: 0 },
+                quality,
+                Metadata::default(),
+                &mut out,
+            )
+            .unwrap();
             let scan = out.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap();
             let mut crc = flate2::Crc::new();
             crc.update(&out[scan..]);

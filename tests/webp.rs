@@ -198,6 +198,35 @@ fn transparency_is_exact_and_only_stored_when_used() {
 }
 
 #[test]
+fn transparency_of_drawings_and_large_pictures_is_exact() {
+    // Large enough to be stored in a way that was only tried on its start.
+    let (w, h) = (900, 800);
+    let mut seed = 5u32;
+    let data: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let alpha = if y < 300 {
+                if (x / 40 + y / 30) % 2 == 0 {
+                    255
+                } else {
+                    0
+                }
+            } else {
+                (x / 4 + y / 9) as u8 ^ (seed >> 30) as u8
+            };
+            [90, 100, 110, alpha]
+        })
+        .collect();
+    let src = png(w, h, png::ColorType::Rgba, &data);
+    let out = btrimg::from_bytes(src).webp(80).to_bytes().unwrap();
+    let (.., channels, pixels) = read(&out);
+    assert_eq!(channels, 4);
+    let alpha = |data: &[u8]| -> Vec<u8> { data.chunks_exact(4).map(|p| p[3]).collect() };
+    assert!(alpha(&pixels) == alpha(&data));
+}
+
+#[test]
 fn reads_lossless_lossy_and_transparent_webp() {
     let (w, h) = (50, 30);
     let data = picture(w, h);
@@ -404,5 +433,71 @@ fn a_first_frame_smaller_than_the_animation_leaves_the_rest_empty() {
     for (i, p) in data.chunks_exact(4).enumerate() {
         let inside = (2..4).contains(&(i % 5)) && (2..4).contains(&(i / 5));
         assert_eq!(p, if inside { [200, 200, 200, 255] } else { [0; 4] });
+    }
+}
+
+#[test]
+fn lossless_output_keeps_every_pixel() {
+    let png = |color: png::ColorType, seed: u32| {
+        let mut x = seed;
+        let data: Vec<u8> = (0..61 * 43 * color.samples())
+            .map(|i| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((i / 7) as u8).wrapping_add((x >> 30) as u8)
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 61, 43);
+        encoder.set_color(color);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&data).unwrap();
+        writer.finish().unwrap();
+        out
+    };
+    let pixels = |image: &[u8]| {
+        let png = btrimg::from_bytes(image).png().to_bytes().unwrap();
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+        decoder.set_transformations(png::Transformations::ALPHA);
+        let mut reader = decoder.read_info().unwrap();
+        let mut out = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut out).unwrap();
+        let gray = reader.output_color_type().0 == png::ColorType::GrayscaleAlpha;
+        if gray {
+            out = out
+                .chunks(2)
+                .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                .collect();
+        }
+        out
+    };
+    for color in [
+        png::ColorType::Grayscale,
+        png::ColorType::GrayscaleAlpha,
+        png::ColorType::Rgb,
+        png::ColorType::Rgba,
+    ] {
+        let source = png(color, 5);
+        let webp = btrimg::from_bytes(source.clone())
+            .webp_lossless()
+            .to_bytes()
+            .unwrap();
+        assert_eq!(&webp[12..16], b"VP8L");
+        assert!(pixels(&webp) == pixels(&source), "{color:?}");
+    }
+    // From a JPEG, it has to be the same as a PNG of it, also after a resize.
+    let jpeg = btrimg::from_bytes(png(png::ColorType::Rgb, 9)).jpeg(80);
+    let jpeg = jpeg.to_bytes().unwrap();
+    for size in [61, 30] {
+        let [a, b] = <[_; 2]>::try_from(
+            btrimg::from_bytes(jpeg.clone())
+                .resize(size, size, btrimg::Fit::Inside)
+                .to_bytes_many([
+                    btrimg::Output::new().png(),
+                    btrimg::Output::new().webp_lossless(),
+                ])
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(pixels(&a) == pixels(&b));
     }
 }

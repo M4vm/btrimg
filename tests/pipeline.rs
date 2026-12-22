@@ -277,10 +277,10 @@ fn output_format_follows_call_then_extension_then_input() {
     assert!(is_png(btrimg::from_bytes(&src[..]), "noextension"));
     assert!(!is_png(btrimg::from_bytes(&src[..]).jpeg(50), "b.png"));
     // Never one format under the name of another, unless asked for.
-    let unknown = btrimg::from_bytes(&src[..]).save(dir.join("c.gif"));
+    let unknown = btrimg::from_bytes(&src[..]).save(dir.join("c.bmp"));
     assert!(matches!(unknown, Err(Error::InvalidArgument(_))));
-    assert!(!dir.join("c.gif").exists());
-    assert!(is_png(btrimg::from_bytes(&src[..]).png(), "c.gif"));
+    assert!(!dir.join("c.bmp").exists());
+    assert!(is_png(btrimg::from_bytes(&src[..]).png(), "c.bmp"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -608,7 +608,7 @@ fn several_files_appear_together_or_not_at_all() {
     let count = || std::fs::read_dir(&dir).unwrap().count();
     assert!(save(&png[..png.len() / 2], ["a.jpg", "b.png"]).is_err());
     assert!(save(&png, ["a.jpg", "missing/b.png"]).is_err());
-    assert!(save(&png, ["a.jpg", "b.gif"]).is_err());
+    assert!(save(&png, ["a.jpg", "b.bmp"]).is_err());
     assert!(save(&png, ["a.jpg", "a.jpg"]).is_err());
     assert_eq!(count(), 0);
     save(&png, ["a.jpg", "b.png"]).unwrap();

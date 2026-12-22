@@ -1,6 +1,7 @@
 //! Alpha handling. Filtering needs premultiplied colour, or the hidden colour
 //! of transparent pixels bleeds into visible edges.
 
+use crate::deep;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::Result;
 
@@ -16,11 +17,29 @@ fn for_each_pixel(row: &mut [u8], channels: usize, f: impl Fn(&mut [u8], u8)) {
     }
 }
 
-pub(crate) fn premultiply(row: &mut [u8], channels: usize) {
+pub(crate) fn premultiply(row: &mut [u8], format: PixelFormat) {
+    let channels = format.channels();
+    if format.is_deep() {
+        return deep::premultiply(row, channels);
+    }
     for_each_pixel(row, channels, |colour, alpha| {
         if alpha != 255 {
             colour.iter_mut().for_each(|c| *c = scale(*c, alpha));
         }
+    });
+}
+
+pub(crate) fn unpremultiply(row: &mut [u8], format: PixelFormat) {
+    let channels = format.channels();
+    if format.is_deep() {
+        return deep::unpremultiply(row, channels);
+    }
+    for_each_pixel(row, channels, |colour, alpha| match u32::from(alpha) {
+        0 => colour.fill(0),
+        255 => {}
+        a => colour
+            .iter_mut()
+            .for_each(|c| *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8),
     });
 }
 
@@ -44,10 +63,10 @@ impl<S: RowSource> RowSource for Premultiply<S> {
     }
 
     fn next_row(&mut self) -> Result<&[u8]> {
-        let channels = self.source.info().format.channels();
+        let format = self.source.info().format;
         self.row.clear();
         self.row.extend_from_slice(self.source.next_row()?);
-        premultiply(&mut self.row, channels);
+        premultiply(&mut self.row, format);
         Ok(&self.row)
     }
 }
@@ -72,18 +91,10 @@ impl<S: RowSource> RowSource for Unpremultiply<S> {
     }
 
     fn next_row(&mut self) -> Result<&[u8]> {
-        let channels = self.source.info().format.channels();
+        let format = self.source.info().format;
         self.row.clear();
         self.row.extend_from_slice(self.source.next_row()?);
-        for_each_pixel(&mut self.row, channels, |colour, alpha| {
-            match u32::from(alpha) {
-                0 => colour.fill(0),
-                255 => {}
-                a => colour
-                    .iter_mut()
-                    .for_each(|c| *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8),
-            }
-        });
+        unpremultiply(&mut self.row, format);
         Ok(&self.row)
     }
 }
