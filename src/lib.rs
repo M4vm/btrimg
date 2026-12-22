@@ -77,6 +77,7 @@ mod buffered;
 mod crop;
 mod deep;
 mod error;
+mod filter;
 mod idct;
 mod jpeg;
 mod jpeg_out;
@@ -107,6 +108,7 @@ use alpha::{Flatten, Premultiply, Unpremultiply};
 use crop::{Crop, Rect};
 use deep::Narrow;
 pub use error::{Error, Result};
+use filter::{Blur, Gray, Sharpen};
 use jpeg::{JpegSource, Target, ToRgb};
 use limits::{Budget, Limits};
 use metadata::{Changes, Metadata};
@@ -293,7 +295,7 @@ pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Pipeline {
 /// Steps to run once an output method is called.
 ///
 /// The steps always run in the same order, however they are called: turn
-/// upright, rotate and flip, crop, resize, add borders, put overlays on, encode.
+/// upright, rotate and flip, crop, resize, grayscale, blur, sharpen, add borders, put overlays on, encode.
 #[must_use = "nothing happens until the pipeline is written out"]
 pub struct Pipeline {
     input: Input,
@@ -306,6 +308,10 @@ pub struct Pipeline {
     bad_angle: Option<i32>,
     crop: Option<(u32, u32, u32, u32)>,
     resize: Option<(u32, u32, Fit)>,
+    blur: Option<f32>,
+    /// Radius and strength.
+    sharpen: Option<(f32, f32)>,
+    grayscale: bool,
     /// Top, right, bottom and left.
     border: [u32; 4],
     overlays: Vec<Overlay>,
@@ -350,6 +356,9 @@ impl Pipeline {
             bad_angle: None,
             crop: None,
             resize: None,
+            blur: None,
+            sharpen: None,
+            grayscale: false,
             border: [0; 4],
             overlays: Vec::new(),
             enlarge: true,
@@ -406,6 +415,33 @@ impl Pipeline {
     /// [`rotate`](Self::rotate) for when.
     pub fn flip_vertical(mut self) -> Self {
         self.turn = self.turn.then(Orientation::from_exif_value(4));
+        self
+    }
+
+    /// Drop the colours. Gray images are stored as such, except in WebP, which has
+    /// no gray.
+    pub fn grayscale(mut self, on: bool) -> Self {
+        self.grayscale = on;
+        self
+    }
+
+    /// Blur with a Gaussian filter, after resizing. `sigma` is its width in pixels,
+    /// from 0.3 for hardly any to 100.
+    ///
+    /// Time and memory grow with it. Strong blur looks the same on a smaller
+    /// picture, so resizing first saves a lot.
+    pub fn blur(mut self, sigma: f32) -> Self {
+        self.blur = Some(sigma);
+        self
+    }
+
+    /// Make edges clearer, after resizing. `sigma` is how far around an edge that
+    /// reaches in pixels, from 0.3 to 100, and `amount` how strong it is, from 0 to 10.
+    ///
+    /// Pictures made much smaller can look a little soft. For those, 0.7 and 0.5 is
+    /// a good start. Only the brightness changes, so edges get no coloured rims.
+    pub fn sharpen(mut self, sigma: f32, amount: f32) -> Self {
+        self.sharpen = Some((sigma, amount));
         self
     }
 
@@ -835,6 +871,19 @@ impl Pipeline {
                 "can only rotate by multiples of 90 degrees, not {degrees}"
             )));
         }
+        let sigmas = self.blur.into_iter().chain(self.sharpen.map(|s| s.0));
+        for sigma in sigmas {
+            if !(0.3..=filter::MAX_SIGMA).contains(&sigma) {
+                return Err(Error::InvalidArgument(format!(
+                    "the width of a blur must be 0.3 to 100 px, not {sigma}"
+                )));
+            }
+        }
+        if self.sharpen.is_some_and(|s| !(0.0..=10.0).contains(&s.1)) {
+            return Err(Error::InvalidArgument(
+                "the amount to sharpen by must be 0 to 10".into(),
+            ));
+        }
         for overlay in &self.overlays {
             overlay.image.check()?;
             let share = overlay.share.unwrap_or(1.0);
@@ -1017,6 +1066,20 @@ impl Pipeline {
             if format == Format::Jpeg && source.info().format.has_alpha() {
                 source = Box::new(Flatten::new(source, self.background));
             }
+            if self.grayscale && !source.info().format.is_gray() {
+                source = Box::new(Gray::new(source));
+            }
+            if let Some(sigma) = self.blur {
+                source = if source.info().format.has_alpha() {
+                    let blur = Blur::new(Premultiply::new(source), sigma, &mut budget)?;
+                    Box::new(Unpremultiply::new(blur))
+                } else {
+                    Box::new(Blur::new(source, sigma, &mut budget)?)
+                };
+            }
+            if let Some((sigma, amount)) = self.sharpen {
+                source = Box::new(Sharpen::new(source, sigma, amount, &mut budget)?);
+            }
             if orientation != Orientation::default() {
                 source = Box::new(Orient::new(source, orientation, &mut budget)?);
             }
@@ -1031,7 +1094,10 @@ impl Pipeline {
                 let mut picture =
                     image.picture(overlay.share, size, settings.limits, &mut budget)?;
                 let profile = metadata.profile.as_ref();
-                let own = profile.filter(|p| conversion.is_none() && profile::fits(p, info.format));
+                let own = profile.filter(|p| {
+                    let same = self.grayscale || profile::fits(p, info.format);
+                    conversion.is_none() && same
+                });
                 if let Some(own) = own.filter(|p| profile::fits(p, PixelFormat::Rgb)) {
                     srgb::from_srgb(own, &mut picture.pixels, &mut budget)?;
                 }
@@ -1044,8 +1110,14 @@ impl Pipeline {
                 (_, stored) => stored,
             };
             let fits = |p: &&Vec<u8>| conversion.is_none() && profile::fits(p, stored);
+            let profile = metadata.profile.as_ref();
+            let gray = if self.grayscale && conversion.is_none() && stored.is_gray() {
+                profile.and_then(|p| profile::to_gray(p))
+            } else {
+                None
+            };
             let mut kept = Metadata {
-                profile: metadata.profile.as_ref().filter(fits).cloned(),
+                profile: gray.or_else(|| profile.filter(fits).cloned()),
                 ..Default::default()
             };
             if self.keep_metadata {

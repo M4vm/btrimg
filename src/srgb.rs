@@ -16,7 +16,7 @@ use crate::{Error, Result};
 /// the profile itself.
 const MEMORY: usize = 8 << 20;
 
-fn read(profile: &[u8]) -> Option<ColorProfile> {
+pub(crate) fn read(profile: &[u8]) -> Option<ColorProfile> {
     let options = ParsingOptions {
         max_profile_size: crate::profile::MAX_LEN,
         max_allowed_clut_size: crate::profile::MAX_LEN,

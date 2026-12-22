@@ -131,6 +131,16 @@ impl PngColours {
     }
 }
 
+/// The profile for the brightness of an image that has an RGB one.
+pub(crate) fn to_gray(profile: &[u8]) -> Option<Vec<u8>> {
+    if !fits(profile, PixelFormat::Rgb) {
+        return None;
+    }
+    let profile = crate::srgb::read(profile)?;
+    // The three curves are the same in all but broken or odd profiles.
+    profile.green_trc.is_some().then(|| finish(profile, true))?
+}
+
 fn from_code([primaries, curve, matrix, range]: [u8; 4]) -> Option<ColorProfile> {
     // PNG allows nothing else.
     if (matrix, range) != (0, 1) {
@@ -162,7 +172,7 @@ fn finish(mut profile: ColorProfile, gray: bool) -> Option<Vec<u8>> {
     }
     if gray {
         let mut to = ColorProfile::new_gray_with_gamma(1.0);
-        to.gray_trc = profile.red_trc.take();
+        to.gray_trc = profile.green_trc.take();
         profile = to;
     }
     let text = |s: &str| {
