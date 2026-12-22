@@ -1,13 +1,14 @@
 use std::io::{BufRead, Seek, SeekFrom, Write};
 
+use png::text_metadata::ITXtChunk;
 use png::{
     BitDepth, ColorType, Decoder, DecodingError, Encoder, EncodingError, Info, Reader,
     Transformations,
 };
 
 use crate::limits::Budget;
+use crate::metadata::{Metadata, PngChunks};
 use crate::orient::Orientation;
-use crate::profile;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
 use crate::{Error, Result};
 
@@ -15,7 +16,7 @@ pub(crate) struct PngSource<R: BufRead + Seek> {
     reader: Reader<R>,
     info: ImageInfo,
     orientation: Orientation,
-    profile: Option<Vec<u8>>,
+    metadata: Metadata,
     /// Interlaced images arrive out of order, so they are decoded whole.
     interlaced: bool,
     image: Vec<u8>,
@@ -33,9 +34,8 @@ fn decode_error(e: DecodingError) -> Error {
 }
 
 impl<R: BufRead + Seek> PngSource<R> {
-    pub(crate) fn new(mut input: R, budget: &mut Budget) -> Result<Self> {
-        // If this fails to read, so will the decoder.
-        let profile = profile::from_png(&mut input).ok().flatten();
+    pub(crate) fn new(mut input: R, want_xmp: bool, budget: &mut Budget) -> Result<Self> {
+        let chunks = PngChunks::read(&mut input, want_xmp);
         input.seek(SeekFrom::Start(0))?;
         let mut decoder = Decoder::new(input);
         // Compressed text is unused and can expand enormously. So can a profile,
@@ -69,11 +69,16 @@ impl<R: BufRead + Seek> PngSource<R> {
         }
         let exif = reader.info().exif_metadata.as_deref();
         let orientation = exif.map_or(Orientation::default(), Orientation::from_exif);
+        let metadata = Metadata {
+            profile: chunks.colours.into_profile(format),
+            exif: exif.map(Into::into),
+            xmp: chunks.xmp,
+        };
         Ok(Self {
             reader,
             info,
             orientation,
-            profile,
+            metadata,
             interlaced,
             image: Vec::new(),
             y: 0,
@@ -84,9 +89,9 @@ impl<R: BufRead + Seek> PngSource<R> {
         self.orientation
     }
 
-    /// The colour profile. Not checked.
-    pub(crate) fn take_profile(&mut self) -> Option<Vec<u8>> {
-        self.profile.take()
+    /// Not checked.
+    pub(crate) fn take_metadata(&mut self) -> Metadata {
+        std::mem::take(&mut self.metadata)
     }
 }
 
@@ -117,7 +122,7 @@ impl<R: BufRead + Seek> RowSource for PngSource<R> {
 /// `source` must not be YCbCr.
 pub(crate) fn encode<S: RowSource, W: Write>(
     mut source: S,
-    profile: Option<Vec<u8>>,
+    metadata: Metadata,
     writer: W,
 ) -> Result<()> {
     let info = source.info();
@@ -125,7 +130,12 @@ pub(crate) fn encode<S: RowSource, W: Write>(
         u32::try_from(n).map_err(|_| Error::InvalidArgument(format!("{n} px is too large for PNG")))
     };
     let mut header = Info::with_size(side(info.width)?, side(info.height)?);
-    header.icc_profile = profile.map(Into::into);
+    header.icc_profile = metadata.profile.map(Into::into);
+    header.exif_metadata = metadata.exif.map(Into::into);
+    if let Some(xmp) = metadata.xmp.and_then(|x| String::from_utf8(x).ok()) {
+        let xmp = ITXtChunk::new("XML:com.adobe.xmp", xmp);
+        header.utf8_text.push(xmp);
+    }
     header.bit_depth = BitDepth::Eight;
     header.color_type = match info.format {
         PixelFormat::Luma => ColorType::Grayscale,

@@ -65,7 +65,7 @@
 //!
 //! # Not supported yet
 //!
-//! Metadata other than the colour profile is dropped. PNG output is always 8 bits
+//! PNG output is always 8 bits
 //! per channel without a palette, and WebP output is always lossy. Only the first
 //! frame of an animation is used.
 
@@ -80,6 +80,7 @@ mod idct;
 mod jpeg;
 mod jpeg_out;
 mod limits;
+mod metadata;
 mod orient;
 mod pad;
 mod png;
@@ -104,6 +105,7 @@ use crop::{Crop, Rect};
 pub use error::{Error, Result};
 use jpeg::{JpegSource, Target, ToRgb};
 use limits::{Budget, Limits};
+use metadata::{Changes, Metadata};
 use orient::{Orient, Orientation};
 use pad::{Pad, Sides};
 use png::PngSource;
@@ -213,16 +215,15 @@ impl Output {
 }
 
 /// A source for each output, which of them runs first, how to turn them, and the
-/// colour profile.
-type Resized = (Vec<Box<dyn RowSource>>, usize, Orientation, Option<Vec<u8>>);
+/// metadata of the input.
+type Resized = (Vec<Box<dyn RowSource>>, usize, Orientation, Metadata);
 
 /// All that is left is to encode.
 struct Job {
     source: Box<dyn RowSource>,
     format: Format,
     quality: u8,
-    /// The colour profile to write.
-    profile: Option<Vec<u8>>,
+    metadata: Metadata,
 }
 
 /// Start from a JPEG, PNG or WebP file. It is opened when the output is written.
@@ -245,6 +246,7 @@ pub struct Pipeline {
     auto_orient: bool,
     fast_shrink: bool,
     srgb: bool,
+    keep_metadata: bool,
     /// Turns on top of the one from EXIF.
     turn: Orientation,
     bad_angle: Option<i32>,
@@ -285,6 +287,7 @@ impl Pipeline {
             auto_orient: true,
             fast_shrink: true,
             srgb: false,
+            keep_metadata: false,
             turn: Orientation::default(),
             bad_angle: None,
             crop: None,
@@ -389,8 +392,8 @@ impl Pipeline {
     }
 
     /// Whether to turn the picture upright from its EXIF orientation. On by
-    /// default. EXIF data is not copied to the output, so with this off a
-    /// rotated photo stays rotated.
+    /// default. With this off a rotated photo stays rotated, unless
+    /// [`keep_metadata`](Self::keep_metadata) passes the orientation on.
     pub fn auto_orient(mut self, on: bool) -> Self {
         self.auto_orient = on;
         self
@@ -418,6 +421,20 @@ impl Pipeline {
     /// is treated as if this were off.
     pub fn to_srgb(mut self, on: bool) -> Self {
         self.srgb = on;
+        self
+    }
+
+    /// Whether to copy the EXIF and XMP data to the output: the camera, the date,
+    /// the author and copyright, and also **the place where a photo was taken**.
+    /// Off by default.
+    ///
+    /// The orientation and size in it are brought up to date, and the small copy
+    /// of the picture that cameras add is taken out, as it would show what was
+    /// cropped away. Everything else stays as it was, including notes in the
+    /// camera maker's own format. What cannot be read, is over 4 MB, or is too
+    /// long for the output format (64 KB in a JPEG) is left out.
+    pub fn keep_metadata(mut self, on: bool) -> Self {
+        self.keep_metadata = on;
         self
     }
 
@@ -514,13 +531,13 @@ impl Pipeline {
                     max_pixels: u64::MAX,
                     max_memory: u64::MAX,
                 });
-                let png = PngSource::new(input, &mut unlimited)?;
+                let png = PngSource::new(input, false, &mut unlimited)?;
                 let info = png.info();
                 let has_alpha = info.format.has_alpha();
                 (info.width, info.height, png.orientation(), has_alpha)
             }
             Format::WebP => {
-                let file = webp::File::read(&mut input)?;
+                let file = webp::File::read(&mut input, false)?;
                 let has_alpha = file.info.format.has_alpha();
                 (
                     file.info.width,
@@ -683,10 +700,10 @@ impl Pipeline {
         for (job, mut writer) in work {
             match job.format {
                 Format::Jpeg => {
-                    jpeg_out::encode(job.source, job.quality, job.profile, &mut writer)?
+                    jpeg_out::encode(job.source, job.quality, job.metadata, &mut writer)?
                 }
-                Format::Png => png::encode(job.source, job.profile, &mut writer)?,
-                Format::WebP => webp::encode(job.source, job.quality, job.profile, &mut writer)?,
+                Format::Png => png::encode(job.source, job.metadata, &mut writer)?,
+                Format::WebP => webp::encode(job.source, job.quality, job.metadata, &mut writer)?,
             }
             writer.flush()?;
         }
@@ -709,15 +726,15 @@ impl Pipeline {
         let quality = |i: usize| outputs[i].quality.unwrap_or(self.quality);
         // What is left to do after resizing, if the colours are converted.
         let mut conversion = None;
-        let (sources, first, orientation, profile) = match from {
+        let (sources, first, orientation, metadata) = match from {
             Format::Jpeg => {
                 // Colours that stay as they are can skip a trip through RGB.
                 let keep_ycbcr = !self.srgb && !formats.contains(&Format::Png);
                 let mut jpeg = JpegSource::new(input, keep_ycbcr, &mut budget)?;
                 let orientation = self.wanted_turn(jpeg.orientation());
-                let profile = jpeg.profile();
+                let metadata = jpeg.metadata();
                 let mut from_cmyk = None;
-                if let (true, Some(profile)) = (self.srgb, &profile) {
+                if let (true, Some(profile)) = (self.srgb, &metadata.profile) {
                     if jpeg.is_cmyk() {
                         from_cmyk = Conversion::new(profile, PixelFormat::Cmyk, &mut budget)?;
                     } else {
@@ -774,15 +791,15 @@ impl Pipeline {
                     };
                     self.crop_and_resize(rows, rect, plans, &formats, first, &mut budget)?
                 };
-                (sources, first, orientation, profile)
+                (sources, first, orientation, metadata)
             }
             Format::Png => {
-                let mut png = PngSource::new(input, &mut budget)?;
-                let (orientation, profile) = (png.orientation(), png.take_profile());
+                let mut png = PngSource::new(input, self.keep_metadata, &mut budget)?;
+                let (orientation, metadata) = (png.orientation(), png.take_metadata());
                 self.build_rgb(
                     png,
                     orientation,
-                    profile,
+                    metadata,
                     &formats,
                     outputs,
                     &mut conversion,
@@ -790,12 +807,12 @@ impl Pipeline {
                 )?
             }
             Format::WebP => {
-                let mut webp = WebpSource::new(input, &mut budget)?;
-                let (orientation, profile) = (webp.orientation(), webp.take_profile());
+                let mut webp = WebpSource::new(input, self.keep_metadata, &mut budget)?;
+                let (orientation, metadata) = (webp.orientation(), webp.take_metadata());
                 self.build_rgb(
                     webp,
                     orientation,
-                    profile,
+                    metadata,
                     &formats,
                     outputs,
                     &mut conversion,
@@ -826,9 +843,23 @@ impl Pipeline {
                 (_, stored) => stored,
             };
             let fits = |p: &&Vec<u8>| conversion.is_none() && profile::fits(p, stored);
-            let profile = profile.as_ref().filter(fits).cloned();
+            let mut kept = Metadata {
+                profile: metadata.profile.as_ref().filter(fits).cloned(),
+                ..Default::default()
+            };
+            if self.keep_metadata {
+                let info = source.info();
+                let changes = Changes {
+                    upright: self.auto_orient,
+                    to_srgb: conversion.is_some(),
+                    size: (info.width, info.height),
+                };
+                let (exif, xmp) = (metadata.exif.as_ref(), metadata.xmp.as_ref());
+                kept.exif = exif.and_then(|exif| metadata::update_exif(exif, changes));
+                kept.xmp = xmp.and_then(|xmp| metadata::update_xmp(xmp, changes));
+            }
             // The input, ours and the encoder's copy.
-            budget.claim(&[profile.as_ref().map_or(0, Vec::len), 3])?;
+            budget.claim(&[kept.len(), 3])?;
             if format == Format::WebP {
                 let info = source.info();
                 let each = webp::encoder_memory(info.format);
@@ -838,7 +869,7 @@ impl Pipeline {
                 source,
                 format,
                 quality: quality(i),
-                profile,
+                metadata: kept,
             });
         }
         Ok((jobs, first))
@@ -850,20 +881,20 @@ impl Pipeline {
         &self,
         source: impl RowSource + 'static,
         orientation: Orientation,
-        profile: Option<Vec<u8>>,
+        metadata: Metadata,
         formats: &[Format],
         outputs: &[Output],
         conversion: &mut Option<Conversion>,
         budget: &mut Budget,
     ) -> Result<Resized> {
         let orientation = self.wanted_turn(orientation);
-        if let (true, Some(profile)) = (self.srgb, &profile) {
+        if let (true, Some(profile)) = (self.srgb, &metadata.profile) {
             *conversion = Conversion::new(profile, source.info().format, budget)?;
         }
         let (rect, plans) = self.plan(source.info(), orientation, outputs)?;
         let first = largest(&plans, rect);
         let sources = self.crop_and_resize(source, rect, plans, formats, first, budget)?;
-        Ok((sources, first, orientation, profile))
+        Ok((sources, first, orientation, metadata))
     }
 }
 

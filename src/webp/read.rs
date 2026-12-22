@@ -5,6 +5,7 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 use super::lossless::LosslessDecoder;
 use super::lossy::LossyDecoder;
 use crate::limits::Budget;
+use crate::metadata::Metadata;
 use crate::orient::Orientation;
 use crate::profile;
 use crate::row::{ImageInfo, PixelFormat, RowSource};
@@ -119,19 +120,20 @@ pub(crate) struct File {
     pub info: ImageInfo,
     pub orientation: Orientation,
     /// Not checked.
-    profile: Option<Vec<u8>>,
+    metadata: Metadata,
     frame: Frame,
 }
 
 impl File {
-    pub(crate) fn read(input: &mut (impl BufRead + Seek)) -> Result<Self> {
+    pub(crate) fn read(input: &mut (impl BufRead + Seek), want_xmp: bool) -> Result<Self> {
         input.seek(SeekFrom::Start(12))?;
         let mut frame = Frame::default();
-        // The size of the whole picture and whether there is EXIF data.
-        let mut header: Option<(usize, usize, bool)> = None;
+        // The size of the whole picture.
+        let mut header: Option<(usize, usize)> = None;
+        let (mut has_exif, mut has_xmp) = (false, false);
         let mut animated = false;
         let mut profile = None;
-        let mut exif = None;
+        let (mut exif, mut xmp) = (None, None);
         while let Some(chunk) = Chunk::next(input)? {
             match &chunk.name {
                 b"VP8X" if header.is_none() && frame.image.is_none() => {
@@ -141,13 +143,17 @@ impl File {
                     };
                     let [w, h] = [&size[..3], &size[3..]].map(number);
                     animated = flags & 2 != 0;
-                    header = Some((w + 1, h + 1, flags & 8 != 0));
+                    header = Some((w + 1, h + 1));
+                    (has_exif, has_xmp) = (flags & 8 != 0, flags & 4 != 0);
                 }
                 b"ICCP" if profile.is_none() && chunk.len <= profile::MAX_LEN as u64 => {
                     profile = Some(chunk.read(input, u64::MAX)?);
                 }
                 b"EXIF" if exif.is_none() && chunk.len <= profile::MAX_LEN as u64 => {
                     exif = Some(chunk.read(input, u64::MAX)?);
+                }
+                b"XMP " if xmp.is_none() && want_xmp && chunk.len <= profile::MAX_LEN as u64 => {
+                    xmp = Some(chunk.read(input, u64::MAX)?);
                 }
                 b"ANMF" if animated && frame.image.is_none() => {
                     let data = chunk.read(input, 16)?;
@@ -172,7 +178,7 @@ impl File {
                 }
                 _ => {}
             }
-            let more = header.is_some_and(|(_, _, has_exif)| has_exif && exif.is_none());
+            let more = has_exif && exif.is_none() || want_xmp && has_xmp && xmp.is_none();
             if frame.image.is_some() && !more {
                 break;
             }
@@ -185,16 +191,16 @@ impl File {
         if frame.width == 0 || frame.height == 0 {
             return Err(Error::Decode("image has a zero dimension".into()));
         }
-        let (width, height) = header.map_or((frame.width, frame.height), |(w, h, _)| (w, h));
+        let (width, height) = header.unwrap_or((frame.width, frame.height));
         let covers = (frame.width, frame.height) == (width, height);
         let inside = frame.x + frame.width <= width && frame.y + frame.height <= height;
         if !inside || !(covers || animated) {
             return Err(damaged("the picture and the file differ in size"));
         }
         let transparent = frame.transparent || frame.alpha.is_some() || !covers;
-        let orientation = exif.map_or(Orientation::default(), |exif| {
+        let orientation = exif.as_ref().map_or(Orientation::default(), |exif| {
             // Some programs keep the prefix that JPEG files need.
-            Orientation::from_exif(exif.strip_prefix(b"Exif\0\0").unwrap_or(&exif))
+            Orientation::from_exif(exif.strip_prefix(b"Exif\0\0").unwrap_or(exif))
         });
         Ok(Self {
             info: ImageInfo {
@@ -207,7 +213,7 @@ impl File {
                 },
             },
             orientation,
-            profile,
+            metadata: Metadata { profile, exif, xmp },
             frame,
         })
     }
@@ -231,8 +237,12 @@ pub(crate) struct WebpSource {
 }
 
 impl WebpSource {
-    pub(crate) fn new(mut input: impl BufRead + Seek, budget: &mut Budget) -> Result<Self> {
-        let file = File::read(&mut input)?;
+    pub(crate) fn new(
+        mut input: impl BufRead + Seek,
+        want_xmp: bool,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let file = File::read(&mut input, want_xmp)?;
         let ImageInfo { width, height, .. } = file.info;
         budget.check_size(width, height)?;
         let frame = &file.frame;
@@ -270,9 +280,9 @@ impl WebpSource {
         self.file.orientation
     }
 
-    /// The colour profile. Not checked.
-    pub(crate) fn take_profile(&mut self) -> Option<Vec<u8>> {
-        self.file.profile.take()
+    /// Not checked.
+    pub(crate) fn take_metadata(&mut self) -> Metadata {
+        std::mem::take(&mut self.file.metadata)
     }
 }
 

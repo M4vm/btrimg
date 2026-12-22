@@ -15,6 +15,7 @@ use std::io::Write;
 use image_webp::{ColorType, WebPEncoder};
 pub(crate) use read::{File, WebpSource};
 
+use crate::metadata::Metadata;
 use crate::row::{PixelFormat, RowSource};
 use crate::{Error, Result};
 
@@ -65,7 +66,7 @@ fn convert(pair: &Pair, ycbcr: bool, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
 pub(crate) fn encode<S: RowSource, W: Write>(
     mut source: S,
     quality: u8,
-    profile: Option<Vec<u8>>,
+    metadata: Metadata,
     mut writer: W,
 ) -> Result<()> {
     let info = source.info();
@@ -153,13 +154,13 @@ pub(crate) fn encode<S: RowSource, W: Write>(
 
     let mut chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     let see_through = alpha.iter().any(|&a| a != 255);
-    if see_through || profile.is_some() {
-        let mut header = vec![
-            u8::from(see_through) << 4 | u8::from(profile.is_some()) << 5,
-            0,
-            0,
-            0,
-        ];
+    let Metadata { profile, exif, xmp } = metadata;
+    let flags = u8::from(profile.is_some()) << 5
+        | u8::from(see_through) << 4
+        | u8::from(exif.is_some()) << 3
+        | u8::from(xmp.is_some()) << 2;
+    if flags != 0 {
+        let mut header = vec![flags, 0, 0, 0];
         for side in [width, height] {
             header.extend(&(side as u32 - 1).to_le_bytes()[..3]);
         }
@@ -173,6 +174,8 @@ pub(crate) fn encode<S: RowSource, W: Write>(
     }
     drop(alpha);
     chunks.push((*b"VP8 ", frame));
+    chunks.extend(exif.map(|exif| (*b"EXIF", exif)));
+    chunks.extend(xmp.map(|xmp| (*b"XMP ", xmp)));
 
     let sizes = chunks.iter().map(|(_, c)| 8 + c.len() + c.len() % 2);
     let size = u32::try_from(4 + sizes.sum::<usize>())

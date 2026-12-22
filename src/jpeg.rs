@@ -10,6 +10,7 @@ use zune_jpeg::{JpegDecoder, PlaneInfo, RawImcuRowStatus, SampleRatios, Scanline
 use crate::baseline::{self, Header, Request};
 use crate::buffered;
 use crate::limits::Budget;
+use crate::metadata::Metadata;
 use crate::orient::Orientation;
 use crate::resize::{Queue, Scaler, Window};
 use crate::row::{ImageInfo, PixelFormat, RowSource};
@@ -160,9 +161,13 @@ impl<T: BufRead + Seek> JpegSource<T> {
         self.info.format = PixelFormat::Cmyk;
     }
 
-    /// The colour profile. Not checked.
-    pub(crate) fn profile(&self) -> Option<Vec<u8>> {
-        self.decoder.icc_profile()
+    /// Not checked.
+    pub(crate) fn metadata(&self) -> Metadata {
+        Metadata {
+            profile: self.decoder.icc_profile(),
+            exif: self.decoder.exif().cloned(),
+            xmp: self.decoder.xmp().cloned(),
+        }
     }
 }
 
