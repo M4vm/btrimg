@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
         p = p.crop(x.into(), y.into(), cw.into(), ch.into());
     }
     if flags & 2 != 0 {
-        let fit = [Fit::Inside, Fit::Cover, Fit::Fill][usize::from(flags >> 6) % 3];
+        let fit = [Fit::Inside, Fit::Cover, Fit::Fill, Fit::Pad][usize::from(flags >> 6)];
         p = p.resize(w.into(), h.into(), fit);
     }
     p = match flags >> 2 & 3 {
@@ -27,6 +27,13 @@ fuzz_target!(|data: &[u8]| {
     };
     p = p.auto_orient(flags & 16 == 0).fast_shrink(flags & 32 == 0);
     p = p.enlarge(quality & 128 == 0).to_srgb(y & 64 != 0);
+    p = p.rotate(i32::from(ch >> 6) * 90);
+    if cw & 64 != 0 {
+        p = p.flip_horizontal();
+    }
+    if cw & 128 != 0 {
+        p = p.pad(1, (cw & 7).into(), 0, (ch & 7).into());
+    }
     let info = p.info();
     let outputs = [
         Output::new(),

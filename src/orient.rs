@@ -15,7 +15,7 @@ pub(crate) struct Orientation {
 
 impl Orientation {
     /// From an EXIF orientation value. Unknown values mean upright.
-    fn from_exif_value(value: u16) -> Self {
+    pub(crate) fn from_exif_value(value: u16) -> Self {
         let (transpose, flip_x, flip_y) = match value {
             2 => (false, true, false),
             3 => (false, true, true),
@@ -52,6 +52,17 @@ impl Orientation {
             (h, w)
         } else {
             (w, h)
+        }
+    }
+
+    /// This, followed by another one.
+    pub(crate) fn then(self, next: Self) -> Self {
+        // The axes of the second one are those of the turned picture.
+        let (flip_x, flip_y) = self.swap((next.flip_x, next.flip_y));
+        Self {
+            transpose: self.transpose != next.transpose,
+            flip_x: self.flip_x != flip_x,
+            flip_y: self.flip_y != flip_y,
         }
     }
 
