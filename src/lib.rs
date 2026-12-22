@@ -13,7 +13,7 @@
 //! # Ok::<(), btrimg::Error>(())
 //! ```
 //!
-//! It reads and writes JPEG and PNG, and can crop, resize with a Lanczos3
+//! It reads and writes JPEG, PNG and WebP, and can crop, resize with a Lanczos3
 //! filter, and turn photos upright from their EXIF orientation. Colour profiles
 //! are copied to the output, so wide-gamut photos keep their look, or used to
 //! convert to sRGB (see [`Pipeline::to_srgb`]).
@@ -55,12 +55,17 @@
 //!   whole. When the output is much smaller, only a small part of the data is
 //!   kept.
 //! - Interlaced PNGs are held in memory whole.
+//! - WebP files are read into memory, though not decoded, at once. Lossless and
+//!   transparent ones also need 4 MB for what later pixels can refer to.
+//! - Writing WebP keeps notes on the whole output, which are about as large as the
+//!   file, and transparency. Room for the worst case is counted.
 //! - Photos stored rotated or upside down need the whole *output* in memory.
 //!
 //! # Not supported yet
 //!
 //! Metadata other than the colour profile is dropped. PNG output is always 8 bits
-//! per channel without a palette. Only the first frame of an animated PNG is used.
+//! per channel without a palette, and WebP output is always lossy. Only the first
+//! frame of an animation is used.
 
 #![warn(missing_docs)]
 
@@ -80,6 +85,7 @@ mod resize;
 mod row;
 mod split;
 mod srgb;
+mod webp;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -101,6 +107,7 @@ use resize::{Resize, Window};
 use row::{ImageInfo, PixelFormat, RowSource};
 use split::Want;
 use srgb::{Conversion, ToSrgb};
+use webp::WebpSource;
 
 /// How [`Pipeline::resize`] treats the requested box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +135,8 @@ pub enum Format {
     Jpeg,
     /// PNG.
     Png,
+    /// WebP. It is read in all its forms, and written with loss.
+    WebP,
 }
 
 /// What the header of an image says. See [`Pipeline::info`].
@@ -184,7 +193,18 @@ impl Output {
         self.format = Some(Format::Png);
         self
     }
+
+    /// Write WebP with the given quality, from 1 to 100.
+    pub fn webp(mut self, quality: u8) -> Self {
+        self.format = Some(Format::WebP);
+        self.quality = Some(quality);
+        self
+    }
 }
+
+/// A source for each output, which of them runs first, how to turn them, and the
+/// colour profile.
+type Resized = (Vec<Box<dyn RowSource>>, usize, Orientation, Option<Vec<u8>>);
 
 /// All that is left is to encode.
 struct Job {
@@ -195,12 +215,12 @@ struct Job {
     profile: Option<Vec<u8>>,
 }
 
-/// Start from a JPEG or PNG file. It is opened when the output is written.
+/// Start from a JPEG, PNG or WebP file. It is opened when the output is written.
 pub fn open(path: impl AsRef<Path>) -> Pipeline {
     Pipeline::new(Input::Path(path.as_ref().to_owned()))
 }
 
-/// Start from an encoded JPEG or PNG in memory.
+/// Start from an encoded JPEG, PNG or WebP in memory.
 pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Pipeline {
     Pipeline::new(Input::Bytes(bytes.into()))
 }
@@ -330,9 +350,10 @@ impl Pipeline {
 
     /// Write JPEG with the given quality, from 1 to 100.
     ///
-    /// Without a call to this or [`png`](Self::png), [`save`](Self::save) goes
-    /// by the file extension, and [`to_bytes`](Self::to_bytes) and
-    /// [`write_to`](Self::write_to) keep the input format. JPEG quality is then 80.
+    /// Without a call to this, [`png`](Self::png) or [`webp`](Self::webp),
+    /// [`save`](Self::save) goes by the file extension, and
+    /// [`to_bytes`](Self::to_bytes) and [`write_to`](Self::write_to) keep the input
+    /// format. The quality is then 80.
     pub fn jpeg(mut self, quality: u8) -> Self {
         self.format = Some(Format::Jpeg);
         self.quality = quality;
@@ -342,6 +363,18 @@ impl Pipeline {
     /// Write PNG.
     pub fn png(mut self) -> Self {
         self.format = Some(Format::Png);
+        self
+    }
+
+    /// Write lossy WebP with the given quality, from 1 to 100. Transparency is
+    /// kept without loss.
+    ///
+    /// Files are a good deal smaller than JPEGs that look the same, but take
+    /// several times as long to make. The format allows up to 16383 pixels per
+    /// side.
+    pub fn webp(mut self, quality: u8) -> Self {
+        self.format = Some(Format::WebP);
+        self.quality = quality;
         self
     }
 
@@ -405,11 +438,21 @@ impl Pipeline {
                 let has_alpha = info.format.has_alpha();
                 (info.width, info.height, png.orientation(), has_alpha)
             }
+            Format::WebP => {
+                let file = webp::File::read(&mut input)?;
+                let has_alpha = file.info.format.has_alpha();
+                (
+                    file.info.width,
+                    file.info.height,
+                    file.orientation,
+                    has_alpha,
+                )
+            }
         };
         let (width, height) = self.wanted_orientation(orientation).swap((width, height));
         Ok(Info {
             format,
-            // Both formats store at most 32 bits.
+            // All formats store at most 32 bits.
             width: width as u32,
             height: height as u32,
             orientation: orientation.exif_value(),
@@ -419,9 +462,9 @@ impl Pipeline {
 
     /// Run the pipeline and write the result to `path`.
     ///
-    /// Unless [`jpeg`](Self::jpeg) or [`png`](Self::png) was called, the extension
-    /// decides the format: `jpg`, `jpeg` or `png`. Any other is an error. Without
-    /// an extension the input format is kept.
+    /// Unless [`jpeg`](Self::jpeg), [`png`](Self::png) or [`webp`](Self::webp) was
+    /// called, the extension decides the format: `jpg`, `jpeg`, `png` or `webp`.
+    /// Any other is an error. Without an extension the input format is kept.
     ///
     /// The file is written under a temporary name and renamed at the end, so a
     /// failure never leaves a broken file or damages an existing one.
@@ -541,7 +584,7 @@ impl Pipeline {
         let qualities = outputs.iter().map(|o| o.quality.unwrap_or(self.quality));
         if qualities.into_iter().any(|q| !(1..=100).contains(&q)) {
             return Err(Error::InvalidArgument(
-                "JPEG quality must be 1 to 100".into(),
+                "the quality must be 1 to 100".into(),
             ));
         }
         let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
@@ -555,6 +598,7 @@ impl Pipeline {
             match job.format {
                 Format::Jpeg => jpeg::encode(job.source, job.quality, job.profile, &mut writer)?,
                 Format::Png => png::encode(job.source, job.profile, &mut writer)?,
+                Format::WebP => webp::encode(job.source, job.quality, job.profile, &mut writer)?,
             }
             writer.flush()?;
         }
@@ -580,7 +624,7 @@ impl Pipeline {
         let (sources, first, orientation, profile) = match from {
             Format::Jpeg => {
                 // Colours that stay as they are can skip a trip through RGB.
-                let keep_ycbcr = !self.srgb && formats.iter().all(|&f| f == Format::Jpeg);
+                let keep_ycbcr = !self.srgb && !formats.contains(&Format::Png);
                 let mut jpeg = JpegSource::new(input, keep_ycbcr, &mut budget)?;
                 let orientation = self.wanted_orientation(jpeg.orientation());
                 let profile = jpeg.profile();
@@ -612,7 +656,8 @@ impl Pipeline {
                                 height: plan.height,
                                 // Turning could split the repeated colour samples.
                                 half_chroma: !to_rgb(i)
-                                    && jpeg::halves_chroma(quality(i))
+                                    && (formats[i] == Format::WebP
+                                        || jpeg::halves_chroma(quality(i)))
                                     && orientation == Orientation::default(),
                             }
                         })
@@ -643,16 +688,29 @@ impl Pipeline {
             }
             Format::Png => {
                 let mut png = PngSource::new(input, &mut budget)?;
-                let orientation = self.wanted_orientation(png.orientation());
-                let profile = png.take_profile();
-                if let (true, Some(profile)) = (self.srgb, &profile) {
-                    conversion = Conversion::new(profile, png.info().format, &mut budget)?;
-                }
-                let (rect, plans) = self.plan(png.info(), orientation, outputs)?;
-                let first = largest(&plans, rect);
-                let sources =
-                    self.crop_and_resize(png, rect, plans, &formats, first, &mut budget)?;
-                (sources, first, orientation, profile)
+                let (orientation, profile) = (png.orientation(), png.take_profile());
+                self.build_rgb(
+                    png,
+                    orientation,
+                    profile,
+                    &formats,
+                    outputs,
+                    &mut conversion,
+                    &mut budget,
+                )?
+            }
+            Format::WebP => {
+                let mut webp = WebpSource::new(input, &mut budget)?;
+                let (orientation, profile) = (webp.orientation(), webp.take_profile());
+                self.build_rgb(
+                    webp,
+                    orientation,
+                    profile,
+                    &formats,
+                    outputs,
+                    &mut conversion,
+                    &mut budget,
+                )?
             }
         };
         let mut jobs = Vec::with_capacity(sources.len());
@@ -667,12 +725,21 @@ impl Pipeline {
             if orientation != Orientation::default() {
                 source = Box::new(Orient::new(source, orientation, &mut budget)?);
             }
-            debug_assert!(format == Format::Jpeg || source.info().format != PixelFormat::YCbCr);
-            let fits =
-                |p: &&Vec<u8>| conversion.is_none() && profile::fits(p, source.info().format);
+            debug_assert!(format != Format::Png || source.info().format != PixelFormat::YCbCr);
+            let stored = match (format, source.info().format) {
+                // It has no gray.
+                (Format::WebP, PixelFormat::Luma | PixelFormat::LumaA) => PixelFormat::Rgb,
+                (_, stored) => stored,
+            };
+            let fits = |p: &&Vec<u8>| conversion.is_none() && profile::fits(p, stored);
             let profile = profile.as_ref().filter(fits).cloned();
             // The input, ours and the encoder's copy.
             budget.claim(&[profile.as_ref().map_or(0, Vec::len), 3])?;
+            if format == Format::WebP {
+                let info = source.info();
+                let each = webp::encoder_memory(info.format);
+                budget.claim(&[info.width, info.height, each])?;
+            }
             jobs.push(Job {
                 source,
                 format,
@@ -681,6 +748,28 @@ impl Pipeline {
             });
         }
         Ok((jobs, first))
+    }
+
+    /// The part of [`build`](Self::build) for formats that hold gray or RGB.
+    #[allow(clippy::too_many_arguments)]
+    fn build_rgb(
+        &self,
+        source: impl RowSource + 'static,
+        orientation: Orientation,
+        profile: Option<Vec<u8>>,
+        formats: &[Format],
+        outputs: &[Output],
+        conversion: &mut Option<Conversion>,
+        budget: &mut Budget,
+    ) -> Result<Resized> {
+        let orientation = self.wanted_orientation(orientation);
+        if let (true, Some(profile)) = (self.srgb, &profile) {
+            *conversion = Conversion::new(profile, source.info().format, budget)?;
+        }
+        let (rect, plans) = self.plan(source.info(), orientation, outputs)?;
+        let first = largest(&plans, rect);
+        let sources = self.crop_and_resize(source, rect, plans, formats, first, budget)?;
+        Ok((sources, first, orientation, profile))
     }
 }
 
@@ -774,10 +863,12 @@ fn format_of(path: &Path) -> Result<Option<Format>> {
         Ok(Some(Format::Png))
     } else if e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") {
         Ok(Some(Format::Jpeg))
+    } else if e.eq_ignore_ascii_case("webp") {
+        Ok(Some(Format::WebP))
     } else {
         Err(Error::InvalidArgument(format!(
             "cannot tell the output format from the extension {e:?}; \
-             use .jpg, .jpeg or .png, or call jpeg() or png()"
+             use .jpg, .jpeg, .png or .webp, or call jpeg(), png() or webp()"
         )))
     }
 }
@@ -793,14 +884,16 @@ fn largest(plans: &[Option<ResizePlan>], rect: Rect) -> usize {
 
 fn sniff<R: Read + Seek>(input: &mut R) -> Result<Format> {
     let mut magic = Vec::new();
-    input.by_ref().take(8).read_to_end(&mut magic)?;
+    input.by_ref().take(12).read_to_end(&mut magic)?;
     input.seek(SeekFrom::Start(0))?;
     if magic.starts_with(&[0xFF, 0xD8]) {
         Ok(Format::Jpeg)
-    } else if magic == *b"\x89PNG\r\n\x1a\n" {
+    } else if magic.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(Format::Png)
+    } else if magic.starts_with(b"RIFF") && magic.ends_with(b"WEBP") {
+        Ok(Format::WebP)
     } else {
-        Err(Error::Decode("not a JPEG or PNG file".into()))
+        Err(Error::Decode("not a JPEG, PNG or WebP file".into()))
     }
 }
 
