@@ -32,10 +32,10 @@ impl<S: RowSource> Pad<S> {
         let (format, colour): (PixelFormat, Vec<u8>) = match from.format {
             PixelFormat::Luma if r == g && g == b => (from.format, vec![r]),
             PixelFormat::Luma => (PixelFormat::Rgb, background.into()),
-            PixelFormat::YCbCr => {
-                let (y, cb, cr) = jpeg_encoder::rgb_to_ycbcr(r, g, b);
-                (from.format, vec![y, cb, cr])
-            }
+            PixelFormat::YCbCr => (
+                from.format,
+                crate::jpeg_out::rgb_to_ycbcr(background).into(),
+            ),
             format if format.has_alpha() => (format, vec![0; format.channels()]),
             format => (format, background.into()),
         };

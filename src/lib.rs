@@ -78,6 +78,7 @@ mod crop;
 mod error;
 mod idct;
 mod jpeg;
+mod jpeg_out;
 mod limits;
 mod orient;
 mod pad;
@@ -681,7 +682,9 @@ impl Pipeline {
         work.swap(0, first);
         for (job, mut writer) in work {
             match job.format {
-                Format::Jpeg => jpeg::encode(job.source, job.quality, job.profile, &mut writer)?,
+                Format::Jpeg => {
+                    jpeg_out::encode(job.source, job.quality, job.profile, &mut writer)?
+                }
                 Format::Png => png::encode(job.source, job.profile, &mut writer)?,
                 Format::WebP => webp::encode(job.source, job.quality, job.profile, &mut writer)?,
             }
@@ -743,7 +746,7 @@ impl Pipeline {
                                 // colour samples.
                                 half_chroma: !to_rgb(i)
                                     && (formats[i] == Format::WebP
-                                        || jpeg::halves_chroma(quality(i)))
+                                        || jpeg_out::halves_chroma(quality(i)))
                                     && orientation == Orientation::default()
                                     && !self.adds_border(&outputs[i]),
                             }

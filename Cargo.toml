@@ -14,13 +14,15 @@ exclude = ["/bench", "/fuzz", "/.github"]
 # The feature also makes `png` compress with zlib-rs, which is twice as fast.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 image-webp = "0.2.5"
-jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 memchr = "2"
 # 0.9 needs a newer Rust than the one above.
 moxcms = "0.8.2"
 png = "0.18.1"
 zune-core = "0.5.4"
 zune-jpeg = "0.5.17"
+
+[dev-dependencies]
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 
 [profile.release]
 lto = "thin"
