@@ -14,7 +14,8 @@
 //! ```
 //!
 //! It reads and writes JPEG, PNG and WebP, and can crop, resize with a Lanczos3
-//! filter, and turn photos upright from their EXIF orientation. Colour profiles
+//! filter, rotate, flip, add borders, and turn photos upright from their EXIF
+//! orientation. Colour profiles
 //! are copied to the output, so wide-gamut photos keep their look, or used to
 //! convert to sRGB (see [`Pipeline::to_srgb`]).
 //!
@@ -59,7 +60,8 @@
 //!   transparent ones also need 4 MB for what later pixels can refer to.
 //! - Writing WebP keeps notes on the whole output, which are about as large as the
 //!   file, and transparency. Room for the worst case is counted.
-//! - Photos stored rotated or upside down need the whole *output* in memory.
+//! - Photos that are rotated or turned upside down, on request or because they
+//!   are stored that way, need the whole *output* in memory.
 //!
 //! # Not supported yet
 //!
@@ -78,6 +80,7 @@ mod idct;
 mod jpeg;
 mod limits;
 mod orient;
+mod pad;
 mod png;
 mod profile;
 mod reader;
@@ -101,6 +104,7 @@ pub use error::{Error, Result};
 use jpeg::{JpegSource, Target, ToRgb};
 use limits::{Budget, Limits};
 use orient::{Orient, Orientation};
+use pad::{Pad, Sides};
 use png::PngSource;
 use reader::SeekBuffer;
 use resize::{Resize, Window};
@@ -120,6 +124,11 @@ pub enum Fit {
     Cover,
     /// Stretch to exactly the requested size.
     Fill,
+    /// Like `Inside`, then add borders on two sides to get exactly the requested
+    /// size. They are transparent if the image can be and the output format
+    /// allows it, and have the [`background`](Pipeline::background) colour
+    /// otherwise.
+    Pad,
 }
 
 enum Input {
@@ -228,15 +237,20 @@ pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Pipeline {
 /// Steps to run once an output method is called.
 ///
 /// The steps always run in the same order, however they are called: turn
-/// upright, crop, resize, encode.
+/// upright, rotate and flip, crop, resize, add borders, encode.
 #[must_use = "nothing happens until the pipeline is written out"]
 pub struct Pipeline {
     input: Input,
     auto_orient: bool,
     fast_shrink: bool,
     srgb: bool,
+    /// Turns on top of the one from EXIF.
+    turn: Orientation,
+    bad_angle: Option<i32>,
     crop: Option<(u32, u32, u32, u32)>,
     resize: Option<(u32, u32, Fit)>,
+    /// Top, right, bottom and left.
+    border: [u32; 4],
     enlarge: bool,
     background: [u8; 3],
     format: Option<Format>,
@@ -253,8 +267,10 @@ impl fmt::Debug for Pipeline {
         };
         f.debug_struct("Pipeline")
             .field("input", &format_args!("{input}"))
+            .field("turn", &self.turn)
             .field("crop", &self.crop)
             .field("resize", &self.resize)
+            .field("border", &self.border)
             .field("enlarge", &self.enlarge)
             .field("format", &self.format)
             .finish_non_exhaustive()
@@ -268,8 +284,11 @@ impl Pipeline {
             auto_orient: true,
             fast_shrink: true,
             srgb: false,
+            turn: Orientation::default(),
+            bad_angle: None,
             crop: None,
             resize: None,
+            border: [0; 4],
             enlarge: true,
             background: [255; 3],
             format: None,
@@ -278,8 +297,67 @@ impl Pipeline {
         }
     }
 
+    /// Rotate clockwise by a multiple of 90 degrees. Negative angles turn the other
+    /// way.
+    ///
+    /// This comes on top of turning the picture upright, and before everything
+    /// else, so [`crop`](Self::crop) and [`resize`](Self::resize) go by the rotated
+    /// picture. Several calls to this and the flips add up, in the order they are
+    /// called.
+    ///
+    /// ```no_run
+    /// use btrimg::Fit;
+    ///
+    /// // At most 800 pixels wide once it lies on its side.
+    /// btrimg::open("in.jpg")
+    ///     .rotate(90)
+    ///     .resize(800, 600, Fit::Inside)
+    ///     .save("out.jpg")?;
+    /// # Ok::<(), btrimg::Error>(())
+    /// ```
+    pub fn rotate(mut self, degrees: i32) -> Self {
+        let value = match degrees.rem_euclid(360) {
+            0 => 1,
+            90 => 6,
+            180 => 3,
+            270 => 8,
+            _ => {
+                self.bad_angle = Some(degrees);
+                return self;
+            }
+        };
+        self.turn = self.turn.then(Orientation::from_exif_value(value));
+        self
+    }
+
+    /// Mirror the picture, so that left and right change places. See
+    /// [`rotate`](Self::rotate) for when.
+    pub fn flip_horizontal(mut self) -> Self {
+        self.turn = self.turn.then(Orientation::from_exif_value(2));
+        self
+    }
+
+    /// Turn the picture over, so that top and bottom change places. See
+    /// [`rotate`](Self::rotate) for when.
+    pub fn flip_vertical(mut self) -> Self {
+        self.turn = self.turn.then(Orientation::from_exif_value(4));
+        self
+    }
+
+    /// Add a border of this many pixels on each side, after resizing. A second
+    /// call replaces the first.
+    ///
+    /// It is transparent if the image can be and the output format allows it, and
+    /// has the [`background`](Self::background) colour otherwise. To fill up to a
+    /// given size, use [`Fit::Pad`]. With both, the border goes around that.
+    pub fn pad(mut self, top: u32, right: u32, bottom: u32, left: u32) -> Self {
+        self.border = [top, right, bottom, left];
+        self
+    }
+
     /// Keep only a rectangle of the original, measured in pixels from the top
-    /// left of the upright picture. It must lie inside the image.
+    /// left of the upright picture, after any [`rotate`](Self::rotate) or flip. It
+    /// must lie inside the image.
     pub fn crop(mut self, x: u32, y: u32, width: u32, height: u32) -> Self {
         self.crop = Some((x, y, width, height));
         self
@@ -302,6 +380,8 @@ impl Pipeline {
     /// | `resize(800, 800, Fit::Inside)` | 800x533 | 300x200 |
     /// | `resize(800, 800, Fit::Cover)` | 800x800 | 200x200 |
     /// | `resize(800, 800, Fit::Fill)` | 800x800 | 200x200 |
+    ///
+    /// [`Fit::Pad`] always gives the full size, with wider borders if needed.
     pub fn enlarge(mut self, on: bool) -> Self {
         self.enlarge = on;
         self
@@ -340,8 +420,8 @@ impl Pipeline {
         self
     }
 
-    /// The colour put behind transparent images when writing JPEG, as red,
-    /// green, blue. The default is white. It is in the image's own colour space,
+    /// The colour of borders, and put behind transparent images when writing JPEG,
+    /// as red, green, blue. The default is white. It is in the image's own colour space,
     /// if it has a colour profile, or in sRGB with [`to_srgb`](Self::to_srgb).
     pub fn background(mut self, rgb: [u8; 3]) -> Self {
         self.background = rgb;
@@ -399,7 +479,7 @@ impl Pipeline {
     /// Read the size and format of the input, without decoding it.
     ///
     /// Only the headers are read, so the image data can still turn out to be
-    /// damaged. Crop, resize and the limits play no part, so this also tells the
+    /// damaged. Rotate, crop, resize and the limits play no part, so this also tells the
     /// size of an image that is over them. Only a PNG that could not fit in the
     /// address space is an error.
     ///
@@ -587,6 +667,11 @@ impl Pipeline {
                 "the quality must be 1 to 100".into(),
             ));
         }
+        if let Some(degrees) = self.bad_angle {
+            return Err(Error::InvalidArgument(format!(
+                "can only rotate by multiples of 90 degrees, not {degrees}"
+            )));
+        }
         let input = std::mem::replace(&mut self.input, Input::Bytes(Vec::new()));
         let (jobs, first) = match input {
             Input::Path(p) => self.build(SeekBuffer::new(File::open(p)?), outputs)?,
@@ -626,7 +711,7 @@ impl Pipeline {
                 // Colours that stay as they are can skip a trip through RGB.
                 let keep_ycbcr = !self.srgb && !formats.contains(&Format::Png);
                 let mut jpeg = JpegSource::new(input, keep_ycbcr, &mut budget)?;
-                let orientation = self.wanted_orientation(jpeg.orientation());
+                let orientation = self.wanted_turn(jpeg.orientation());
                 let profile = jpeg.profile();
                 let mut from_cmyk = None;
                 if let (true, Some(profile)) = (self.srgb, &profile) {
@@ -654,11 +739,13 @@ impl Pipeline {
                                 windows: plan.windows,
                                 width: plan.width,
                                 height: plan.height,
-                                // Turning could split the repeated colour samples.
+                                // Turning and borders could split the repeated
+                                // colour samples.
                                 half_chroma: !to_rgb(i)
                                     && (formats[i] == Format::WebP
                                         || jpeg::halves_chroma(quality(i)))
-                                    && orientation == Orientation::default(),
+                                    && orientation == Orientation::default()
+                                    && !self.adds_border(&outputs[i]),
                             }
                         })
                         .collect();
@@ -725,6 +812,10 @@ impl Pipeline {
             if orientation != Orientation::default() {
                 source = Box::new(Orient::new(source, orientation, &mut budget)?);
             }
+            if self.adds_border(&outputs[i]) {
+                let sides = self.border_for(&outputs[i], source.info())?;
+                source = Box::new(Pad::new(source, sides, self.background));
+            }
             debug_assert!(format != Format::Png || source.info().format != PixelFormat::YCbCr);
             let stored = match (format, source.info().format) {
                 // It has no gray.
@@ -762,7 +853,7 @@ impl Pipeline {
         conversion: &mut Option<Conversion>,
         budget: &mut Budget,
     ) -> Result<Resized> {
-        let orientation = self.wanted_orientation(orientation);
+        let orientation = self.wanted_turn(orientation);
         if let (true, Some(profile)) = (self.srgb, &profile) {
             *conversion = Conversion::new(profile, source.info().format, budget)?;
         }
@@ -780,6 +871,43 @@ impl Pipeline {
         } else {
             Orientation::default()
         }
+    }
+
+    /// The same, with what was asked for on top.
+    fn wanted_turn(&self, stored: Orientation) -> Orientation {
+        self.wanted_orientation(stored).then(self.turn)
+    }
+
+    fn adds_border(&self, output: &Output) -> bool {
+        let resize = output.resize.or(self.resize);
+        self.border != [0; 4] || matches!(resize, Some((_, _, Fit::Pad)))
+    }
+
+    /// The border around an output that is finished otherwise.
+    fn border_for(&self, output: &Output, info: ImageInfo) -> Result<Sides> {
+        let [top, right, bottom, left] = self.border.map(|n| n as usize);
+        let mut sides = Sides {
+            top,
+            right,
+            bottom,
+            left,
+        };
+        if let Some((w, h, Fit::Pad)) = output.resize.or(self.resize) {
+            // The picture was made to fit in this.
+            let (x, y) = (w as usize - info.width, h as usize - info.height);
+            sides.left = left.saturating_add(x / 2);
+            sides.right = right.saturating_add(x - x / 2);
+            sides.top = top.saturating_add(y / 2);
+            sides.bottom = bottom.saturating_add(y - y / 2);
+        }
+        let fits = |a: usize, b: usize, c| a.saturating_add(b).saturating_add(c) <= MAX_SIDE;
+        if !fits(sides.left, sides.right, info.width) || !fits(sides.top, sides.bottom, info.height)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "a picture with borders can have at most {MAX_SIDE} px per side"
+            )));
+        }
+        Ok(sides)
     }
 
     /// The part of the stored image to use, and how to resize it for each output.
@@ -965,12 +1093,15 @@ impl ResizePlan {
     }
 }
 
+/// The largest side that can be asked for.
+const MAX_SIDE: usize = 65535;
+
 fn plan_resize(
     (sw, sh): (usize, usize),
     (w, h, fit): (u32, u32, Fit),
     enlarge: bool,
 ) -> Result<ResizePlan> {
-    if w == 0 || h == 0 || w > 65535 || h > 65535 {
+    if w == 0 || h == 0 || w as usize > MAX_SIDE || h as usize > MAX_SIDE {
         return Err(Error::InvalidArgument(
             "output size must be 1 to 65535 px per side".into(),
         ));
@@ -980,13 +1111,13 @@ fn plan_resize(
         let (scale_x, scale_y) = (w as f64 / sw as f64, h as f64 / sh as f64);
         // `Inside` leaves room on one side, which does not count.
         let scale = match fit {
-            Fit::Inside => scale_x.min(scale_y),
+            Fit::Inside | Fit::Pad => scale_x.min(scale_y),
             Fit::Cover | Fit::Fill => scale_x.max(scale_y),
         };
         if scale > 1.0 {
             let side = |n: usize, max: usize| ((n as f64 / scale).round() as usize).clamp(1, max);
             (w, h) = match fit {
-                Fit::Inside => (sw, sh),
+                Fit::Inside | Fit::Pad => (sw, sh),
                 Fit::Cover | Fit::Fill => (side(w, sw), side(h, sh)),
             };
         }
@@ -999,7 +1130,8 @@ fn plan_resize(
             width: w,
             height: h,
         },
-        Fit::Inside => {
+        // The borders come later.
+        Fit::Inside | Fit::Pad => {
             let scale = scale_x.min(scale_y);
             let side = |n: usize, max: usize| ((n as f64 * scale).round() as usize).clamp(1, max);
             ResizePlan {

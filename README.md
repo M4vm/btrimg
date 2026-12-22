@@ -34,9 +34,11 @@ btrimg::open("in.jpg").save_many([
 ## Features
 
 - Reads and writes JPEG, PNG and WebP, all without C code
-- Lanczos3 resize that fits inside a box, covers it, or stretches to it
+- Lanczos3 resize that fits inside a box, covers it, fills it up with
+  borders, or stretches to it
 - Makes several sizes from one decode, each with its own format and quality
 - Crop
+- Rotates by quarter turns, flips, and adds borders or fills up to an exact size
 - Can leave small images at their size instead of enlarging them
 - Reads the size, format and orientation of a file without decoding it
 - Turns photos upright from their EXIF orientation
@@ -96,8 +98,8 @@ are for 24 MP:
 | Writing WebP | about the size of the file. `max_memory` counts 2 bytes per output pixel, or 8 if it may be transparent |
 | Converting to sRGB | 8 MB, by estimate |
 | Several sizes at once | all but the largest output |
-| Photo stored rotated, when resized | the size of the output |
-| Photo stored rotated, at full size | 70 MB |
+| Photo stored rotated, or rotated on request, when resized | the size of the output |
+| The same, at full size | 70 MB |
 
 `max_memory` counts all of these before decoding starts.
 
