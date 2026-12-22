@@ -186,12 +186,14 @@ enum Kind {
     Deep,
     /// At most this many colours.
     Palette(u16),
+    /// WebP that keeps every pixel.
+    Lossless,
 }
 
 impl Kind {
     fn for_png(self, dither: bool) -> png::Kind {
         match self {
-            Kind::Plain => png::Kind::Plain,
+            Kind::Plain | Kind::Lossless => png::Kind::Plain,
             Kind::Deep => png::Kind::Deep,
             Kind::Palette(colours) => png::Kind::Palette(colours, dither),
         }
@@ -258,6 +260,13 @@ impl Output {
         self.format = Some(Format::WebP);
         self.kind = Kind::Plain;
         self.quality = Some(quality);
+        self
+    }
+
+    /// Write WebP without loss. See [`Pipeline::webp_lossless`].
+    pub fn webp_lossless(mut self) -> Self {
+        self.format = Some(Format::WebP);
+        self.kind = Kind::Lossless;
         self
     }
 }
@@ -621,6 +630,17 @@ impl Pipeline {
         self
     }
 
+    /// Write WebP that keeps every pixel exactly.
+    ///
+    /// Files are usually a good deal smaller than PNG, most of all for graphics, but
+    /// take longer to make. For photos the lossy [`webp`](Self::webp) is many times
+    /// smaller.
+    pub fn webp_lossless(mut self) -> Self {
+        self.format = Some(Format::WebP);
+        self.kind = Kind::Lossless;
+        self
+    }
+
     /// Refuse images with more pixels than this. The default is 2^28, or about
     /// 268 megapixels.
     pub fn max_pixels(mut self, pixels: u64) -> Self {
@@ -857,6 +877,9 @@ impl Pipeline {
                     let kind = job.kind.for_png(self.dither);
                     png::encode(job.source, kind, job.metadata, &mut writer)?
                 }
+                Format::WebP if job.kind == Kind::Lossless => {
+                    webp::encode_lossless(job.source, job.metadata, &mut writer)?
+                }
                 Format::WebP => webp::encode(job.source, job.quality, job.metadata, &mut writer)?,
             }
             writer.flush()?;
@@ -953,12 +976,14 @@ impl Pipeline {
             .map(|o| o.format.or(self.format).unwrap_or(from))
             .collect();
         let quality = |i: usize| outputs[i].quality.unwrap_or(self.quality);
+        let needs_rgb =
+            |i: usize| formats[i] == Format::Png || self.kind_of(&outputs[i]) == Kind::Lossless;
         // What is left to do after resizing, if the colours are converted.
         let mut conversion = None;
         let (sources, first, orientation, metadata) = match from {
             Format::Jpeg => {
                 // Colours that stay as they are can skip a trip through RGB.
-                let keep_ycbcr = !srgb && !formats.contains(&Format::Png);
+                let keep_ycbcr = !srgb && !(0..formats.len()).any(needs_rgb);
                 let mut jpeg = JpegSource::new(input, keep_ycbcr, &mut budget)?;
                 let orientation = self.wanted_turn(jpeg.orientation());
                 let metadata = jpeg.metadata();
@@ -971,9 +996,8 @@ impl Pipeline {
                         conversion = Conversion::new(profile, format, &mut budget)?;
                     }
                 }
-                let to_rgb = |i: usize| {
-                    formats[i] == Format::Png || matches!(conversion, Some(Conversion::Rgb { .. }))
-                };
+                let to_rgb =
+                    |i: usize| needs_rgb(i) || matches!(conversion, Some(Conversion::Rgb { .. }));
                 let (rect, plans) = self.plan(jpeg.info(), orientation, outputs)?;
                 let first = largest(&plans, rect);
                 let resizes = plans.len() > 1 || plans[0].is_some();
@@ -1135,8 +1159,11 @@ impl Pipeline {
             budget.claim(&[kept.len(), 3])?;
             if format == Format::WebP {
                 let info = source.info();
-                let each = webp::encoder_memory(info.format);
-                budget.claim(&[info.width, info.height, each])?;
+                budget.claim(&[if kind == Kind::Lossless {
+                    webp::lossless_memory(info)
+                } else {
+                    webp::encoder_memory(info)
+                }])?;
             }
             if format == Format::Png {
                 png::claim_encoder(source.info(), kind.for_png(self.dither), &mut budget)?;
